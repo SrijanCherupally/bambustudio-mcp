@@ -122,6 +122,17 @@ class Project:
         self._files[name] = data
         self._dirty.add(name)
 
+    _THUMB_RE = re.compile(r"Metadata/(plate|plate_no_light|top|pick)_\d+(_small)?\.png")
+
+    def drop_plate_thumbnails(self) -> int:
+        """Remove plate renders so the CLI draws fresh ones (it keeps stale ones otherwise)."""
+        names = [n for n in self._files if self._THUMB_RE.fullmatch(n)]
+        for n in names:
+            del self._files[n]
+        if names:
+            self._dirty.add("__thumbnails__")
+        return len(names)
+
     @property
     def is_sliced(self) -> bool:
         return any(re.fullmatch(r"Metadata/plate_\d+\.gcode", n) for n in self._files)
@@ -152,6 +163,53 @@ class Project:
             self._mark_different(k)
         self._project_cfg = cfg
         self._dirty.add(PROJECT_SETTINGS)
+        return changed
+
+    # Per-filament keys the CLI leaves at length 1 when it loads several filaments from files.
+    _PER_FILAMENT_KEYS = ("default_filament_colour", "filament_change_length_nc", "filament_colour", "filament_map",
+                          "filament_map_2", "filament_is_mixed", "filament_mixed_gradient",
+                          "filament_mixed_gradient_curve", "filament_mixed_gradient_per_part", "filament_nozzle_map",
+                          "filament_volume_map", "filament_multi_colour", "filament_colour_type")
+
+    def repair_for_cli(self) -> list[str]:
+        """Fix config the Bambu Studio CLI writes inconsistently, so the project slices.
+
+        - ``extruder_nozzle_stats`` empty (CLI export without slicing) -> slicing fails with -100 on
+          multi-nozzle printers (H2D/X2D).
+        - With several filaments, a few per-filament lists stay at length 1 and the flush matrix has the
+          wrong size -> slicing fails with -100 as soon as the filaments differ.
+        Returns the keys changed."""
+        cfg = self.project_settings
+        if not cfg:
+            return []
+        changed: list[str] = []
+        n_fil = len(cfg.get("filament_settings_id") or [])
+        n_ext = len(cfg.get("nozzle_diameter") or []) or 1
+        if not cfg.get("extruder_nozzle_stats") and cfg.get("nozzle_volume_type"):
+            cfg["extruder_nozzle_stats"] = [f"{t}#1" for t in cfg["nozzle_volume_type"]]
+            changed.append("extruder_nozzle_stats")
+        if n_fil > 1:
+            for k in self._PER_FILAMENT_KEYS:
+                v = cfg.get(k)
+                if isinstance(v, list) and 0 < len(v) < n_fil:
+                    cfg[k] = v + [v[-1]] * (n_fil - len(v))
+                    changed.append(k)
+            if isinstance(cfg.get("flush_multiplier"), list) and len(cfg["flush_multiplier"]) < n_ext:
+                fm = cfg["flush_multiplier"]
+                cfg["flush_multiplier"] = fm + [fm[-1]] * (n_ext - len(fm))
+                changed.append("flush_multiplier")
+            m = cfg.get("flush_volumes_matrix")
+            if isinstance(m, list) and len(m) != n_ext * n_fil * n_fil:
+                off = next((x for x in m if x not in ("0", "0.0")), "280")
+                cfg["flush_volumes_matrix"] = ["0" if i == j else off
+                                               for _ in range(n_ext) for i in range(n_fil) for j in range(n_fil)]
+                changed.append("flush_volumes_matrix")
+            vec = cfg.get("flush_volumes_vector")
+            if isinstance(vec, list) and len(vec) != n_ext * n_fil:
+                cfg["flush_volumes_vector"] = [vec[0] if vec else "140"] * (n_ext * n_fil)
+                changed.append("flush_volumes_vector")
+        if changed:
+            self._dirty.add(PROJECT_SETTINGS)
         return changed
 
     def _mark_different(self, key: str) -> None:
@@ -212,8 +270,36 @@ class Project:
                 root = ET.Element("config")
                 self._settings_tree = ET.ElementTree(root)
             else:
-                self._settings_tree = ET.ElementTree(ET.fromstring(raw))
+                try:
+                    root = ET.fromstring(raw)
+                except ET.ParseError:
+                    root = ET.fromstring(_repair_metadata_quotes(raw))
+                self._settings_tree = ET.ElementTree(root)
         return self._settings_tree.getroot()
+
+    def object_overrides(self) -> dict[str, set[str]]:
+        """Object id -> keys of its object-level setting overrides."""
+        return {o.get("id"): set(self._meta(o)) - {"name", "extruder"} for o in self.settings_root.findall("object")}
+
+    def prune_object_settings(self, keep: dict[str, set[str]] | None = None) -> int:
+        """Drop object-level metadata that duplicates global config keys, except keys listed in keep.
+
+        The Bambu Studio CLI copies the whole process config into every object when --orient is used,
+        which would silently pin every setting per object (later global changes would not apply)."""
+        keep = keep or {}
+        config_keys = set(self.project_settings) | {"compatible_printers", "compatible_printers_condition",
+                                                    "compatible_prints", "compatible_prints_condition", "inherits"}
+        removed = 0
+        for o in self.settings_root.findall("object"):
+            kept = keep.get(o.get("id"), set())
+            for m in list(o.findall("metadata")):
+                k = m.get("key")
+                if k in config_keys and k not in ("name", "extruder") and k not in kept:
+                    o.remove(m)
+                    removed += 1
+        if removed:
+            self._touch_settings()
+        return removed
 
     def _touch_settings(self):
         self._dirty.add(MODEL_SETTINGS)
@@ -587,6 +673,15 @@ class Project:
         self._dirty.clear()
         self.path = target
         return target
+
+
+_META_LINE_RE = re.compile(rb'^(\s*<metadata\b[^\n]*?\bvalue=")(.*)("\s*/>\s*)$', re.M)
+
+
+def _repair_metadata_quotes(raw: bytes) -> bytes:
+    """Bambu Studio writes some values with unescaped quotes, e.g.
+    value=""Bambu Lab X2D 0.4 nozzle"" (string lists). Escape them so the XML parses."""
+    return _META_LINE_RE.sub(lambda m: m.group(1) + m.group(2).replace(b'"', b"&quot;") + m.group(3), raw)
 
 
 _VERTEX_RE = re.compile(r'<vertex\b[^>]*?x="([^"]+)"[^>]*?y="([^"]+)"[^>]*?z="([^"]+)"')

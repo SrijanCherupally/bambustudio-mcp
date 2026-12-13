@@ -72,4 +72,8 @@ def test_check_response_and_handoff_url():
     with pytest.raises(CommandRejected):
         check_response({"result": "fail", "reason": "no permission"}, "pause", "normal")
     url = bambu_connect_url("/tmp/my cube.gcode.3mf")
-    assert url == "bambu-connect://import-file?path=%2Ftmp%2Fmy%20cube.gcode.3mf&name=my%20cube&version=1.0.0"
+    from pathlib import Path
+    from urllib.parse import quote
+
+    expected_path = quote(str(Path("/tmp/my cube.gcode.3mf").resolve()), safe="")  # C:\tmp\... on Windows
+    assert url == f"bambu-connect://import-file?path={expected_path}&name=my%20cube&version=1.0.0"

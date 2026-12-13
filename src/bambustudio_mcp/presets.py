@@ -41,13 +41,16 @@ def _load_json(path: Path) -> dict | None:
 
 
 def _merge_values(base: Any, over: Any) -> Any:
-    """Child list values may contain "nil" meaning "keep the parent's entry"."""
+    """Child list values may contain "nil" meaning "keep the parent's entry".
+
+    When the parent has no entry, "nil" must stay "nil": for nullable filament options it means
+    "use the printer/process value", and the CLI rejects the preset file if it becomes ""."""
     if isinstance(over, list) and any(v == "nil" for v in over):
         base_list = base if isinstance(base, list) else []
         out = []
         for i, v in enumerate(over):
             if v == "nil":
-                out.append(base_list[i] if i < len(base_list) else (base_list[-1] if base_list else ""))
+                out.append(base_list[i] if i < len(base_list) else (base_list[-1] if base_list else "nil"))
             else:
                 out.append(v)
         return out

@@ -45,3 +45,11 @@ def test_coerce_like():
     assert coerce_like(["1", "2"], 5) == ["5", "5"]
     assert coerce_like("0", True) == "1"
     assert coerce_like(None, 0.16) == "0.16"
+
+
+def test_nil_without_parent_value_stays_nil():
+    # Nullable filament options ("nil" = use printer value) must not become "" (CLI rejects that).
+    from bambustudio_mcp.presets import _merge_values
+
+    assert _merge_values(None, ["nil", "nil"]) == ["nil", "nil"]
+    assert _merge_values(["1"], ["nil", "2"]) == ["1", "2"]

@@ -171,9 +171,13 @@ class Slicer:
                 args += ["--export-png", str(export_png)]
             same = project.resolve() == output.resolve()
             src = project
-            if same:  # never let the CLI read and write the same file
-                src = tmp / ("input_" + project.name)
-                shutil.copy2(project, src)
+            # Work on a copy: repair CLI-written config so it slices, and drop old plate renders so the
+            # output gets thumbnails of the current state. Also never lets the CLI read and write one file.
+            fixed = Project(project)
+            fixed.repair_for_cli()
+            fixed.drop_plate_thumbnails()
+            src = tmp / ("input_" + project.name)
+            fixed.save(src)
             return self._run(args, [str(src)], output.name, output.parent)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

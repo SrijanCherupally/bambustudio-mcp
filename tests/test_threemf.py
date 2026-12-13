@@ -105,3 +105,37 @@ def test_slice_info(tmp_path, project_file):
     assert si["print_time"] == "1h 02m" and si["weight_g"] == 12.5
     assert si["filaments"][0]["used_g"] == 12.5
     assert p.thumbnail(1) == b"\x89PNG"
+
+
+def test_repair_unescaped_quotes_in_model_settings():
+    from bambustudio_mcp.threemf import _repair_metadata_quotes
+
+    raw = b'<config>\n  <object id="2">\n    <metadata key="compatible_printers" value=""Bambu Lab X2D 0.4 nozzle""/>\n  </object>\n</config>\n'
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(_repair_metadata_quotes(raw))
+    assert root.find("object/metadata").get("value") == '"Bambu Lab X2D 0.4 nozzle"'
+
+
+def test_prune_object_settings_and_repair_for_cli(project_file):
+    p = Project(project_file)
+    p.set_object_settings(2, {"layer_height": 0.2, "wall_loops": 4})
+    removed = p.prune_object_settings(keep={"2": {"wall_loops"}})
+    assert removed == 1
+    assert next(o for o in p.objects() if o["id"] == 2)["setting_overrides"] == {"wall_loops": "4"}
+
+    cfg = p.project_settings
+    cfg["filament_settings_id"] = ["A", "B"]
+    cfg["filament_colour"] = ["#FFFFFF"]
+    cfg["filament_map"] = ["1"]
+    cfg["nozzle_diameter"] = ["0.4", "0.4"]
+    cfg["nozzle_volume_type"] = ["Standard", "Standard"]
+    cfg["extruder_nozzle_stats"] = []
+    cfg["flush_volumes_matrix"] = ["0", "280", "280", "0"] * 4
+    cfg["flush_volumes_vector"] = ["140"] * 8
+    changed = p.repair_for_cli()
+    assert {"extruder_nozzle_stats", "filament_colour", "filament_map", "flush_volumes_matrix"} <= set(changed)
+    assert cfg["extruder_nozzle_stats"] == ["Standard#1", "Standard#1"]
+    assert cfg["filament_colour"] == ["#FFFFFF", "#FFFFFF"]
+    assert len(cfg["flush_volumes_matrix"]) == 8 and len(cfg["flush_volumes_vector"]) == 4
+    assert p.repair_for_cli() == []

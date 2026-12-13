@@ -159,9 +159,14 @@ def create_project(models: list[str], printer_preset: str, process_preset: str |
                                 process_overrides=settings)
     if not res.ok:
         return res.as_dict()
+    p = Project(out)
+    changed = bool(p.repair_for_cli())
+    if orient and all(x.suffix.lower() != ".3mf" for x in paths):
+        changed = p.prune_object_settings() > 0 or changed  # undo the CLI copying the process into every object
     if filament_colors:
-        p = Project(out)
         p.set_filament_colors({i + 1: c for i, c in enumerate(filament_colors)})
+        changed = True
+    if changed:
         p.save()
     summary = Project(out).summary()
     summary["cli"] = res.as_dict()
@@ -264,7 +269,12 @@ def transform_object(path: str, object: str, rotate_x: float = 0, rotate_y: floa
 def orient_and_arrange(path: str, orient: bool = True, arrange: bool = True, allow_rotations: bool = False) -> dict:
     """Run Bambu Studio's auto-orient and/or auto-arrange on an existing project."""
     src = _path(path)
+    before = Project(src).object_overrides()
     res = SLICER.reprocess(src, src, orient=orient, arrange=arrange, allow_rotations=allow_rotations)
+    if res.ok and orient:
+        p = Project(src)
+        if p.prune_object_settings(keep=before):
+            p.save()
     return {"cli": res.as_dict(), "objects": Project(src).objects() if res.ok else None}
 
 
@@ -285,15 +295,16 @@ def preview_plate(path: str, plate: int = 1):
     p = Project(src)
     data = p.thumbnail(plate) if p.is_sliced else None
     if data is None:
+        # --export-png is rejected by current Bambu Studio builds. Re-exporting a copy without the old
+        # plate renders makes the CLI draw fresh thumbnails of the current state.
         tmp = SLICER.new_tmp()
         try:
             out = tmp / "preview.3mf"
-            res = SLICER.reprocess(src, out, export_png=plate)
-            pngs = sorted(tmp.glob("*.png"))
-            if pngs:
-                data = pngs[0].read_bytes()
-            elif res.ok:
+            res = SLICER.reprocess(src, out)
+            if res.ok:
                 data = Project(out).thumbnail(plate)
+            if data is None:
+                data = p.thumbnail(plate)  # last saved thumbnail (may predate recent edits)
             if data is None:
                 return {"error": "could not render preview", "cli": res.as_dict()}
         finally:
