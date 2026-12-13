@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bambustudio-mcp"
+version = "0.1.0"
+description = "Fast MCP server for Bambu Lab printers: Bambu Studio CLI slicing + direct LAN printer control"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "mcp>=1.2",
+    "paho-mqtt>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+bambustudio-mcp = "bambustudio_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bambustudio_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

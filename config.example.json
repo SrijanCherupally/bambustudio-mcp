@@ -1,0 +1,12 @@
+{
+  "printers": {
+    "my-printer": {
+      "ip": "192.168.1.50",
+      "serial": "YOUR_SERIAL",
+      "access_code": "YOUR_ACCESS_CODE",
+      "model": "X1C"
+    }
+  },
+  "default_printer": "my-printer",
+  "work_dir": "C:/Users/YOU/BambuMCP"
+}
