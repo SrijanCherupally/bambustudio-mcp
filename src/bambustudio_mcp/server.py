@@ -19,6 +19,7 @@ except ImportError:  # mcp 1.x
     from mcp.server.fastmcp.exceptions import ToolError  # type: ignore
 
 from . import __version__
+from . import app as appbridge
 from . import camera as cam
 from .ams import auto_map
 from .config import load_config
@@ -47,12 +48,20 @@ Bambu Lab printing toolkit. Typical flow:
 While printing: printer_status, camera_snapshot. Control tools (pause/stop/speed/temps/fans/light/gcode)
 only work when the printer is in Developer Mode; in normal mode they report that the printer refused.
 Always confirm with the user before start_print or stop.
+
+Bambu Studio app bridge (Windows, the app must be running): the app is connected to the printer through
+the Bambu cloud, so it works without Developer Mode or a LAN link. show_in_app(path) loads a project into
+the open app window (pass show_in_app=true to the edit tools to do this after each change); app_slice()
+presses Slice plate; app_status() reads job/progress/temperatures from the Device tab; app_print() opens
+the print dialog and reports it; app_print(confirm=true) presses Send, only after the user explicitly
+says to print. These tools bring Bambu Studio to the front and briefly use the mouse.
 """
 
 CFG = load_config()
 PRESETS = default_library(CFG)
 SLICER = Slicer(CFG, PRESETS)
 POOL = PrinterPool(CFG)
+APP = appbridge.BambuApp(CFG.bambu_studio_path, CFG.bambu_data_dir)
 
 mcp = _Server("bambustudio-mcp", instructions=INSTRUCTIONS)
 
@@ -82,6 +91,19 @@ def _path(p: str) -> Path:
     if not path.is_absolute():
         path = CFG.work_dir / path
     return path
+
+
+def _maybe_show(result: Any, path: Path, show: bool) -> Any:
+    """Load the file into the open Bambu Studio window after an edit, when asked to."""
+    if not show:
+        return result
+    try:
+        shown = APP.show(path, on_unsaved="cancel")
+    except Exception as e:  # never fail the edit itself because of the app
+        shown = {"shown": False, "error": f"{type(e).__name__}: {e}"}
+    if isinstance(result, dict):
+        return {**result, "app": shown}
+    return {"result": result, "app": shown}
 
 
 def _out_path(src: Path, output: str | None, suffix: str) -> Path:
@@ -139,7 +161,8 @@ def create_project(models: list[str], printer_preset: str, process_preset: str |
                    filament_presets: list[str] | None = None, object_filaments: list[int] | None = None,
                    filament_colors: list[str] | None = None, orient: bool = True, arrange: bool = True,
                    allow_rotations: bool = False, scale: float | None = None,
-                   settings: dict[str, Any] | None = None, output: str | None = None) -> dict:
+                   settings: dict[str, Any] | None = None, output: str | None = None,
+                   show_in_app: bool = False) -> dict:
     """Create a Bambu Studio project (.3mf) from STL/STEP/OBJ/3MF files using the given presets.
 
     - filament_presets: one preset per filament slot (slot 1, 2, ...).
@@ -147,6 +170,7 @@ def create_project(models: list[str], printer_preset: str, process_preset: str |
     - filament_colors: "#RRGGBB" or color names per slot.
     - orient: auto-orient for best printability. arrange: auto-arrange on the plate.
     - settings: process setting overrides, e.g. {"layer_height": 0.16, "sparse_infill_density": "20%"}.
+    - show_in_app: also load the project into the open Bambu Studio window.
     """
     paths = [_path(m) for m in models]
     for p in paths:
@@ -170,7 +194,7 @@ def create_project(models: list[str], printer_preset: str, process_preset: str |
         p.save()
     summary = Project(out).summary()
     summary["cli"] = res.as_dict()
-    return summary
+    return _maybe_show(summary, out, show_in_app)
 
 
 @tool
@@ -181,48 +205,55 @@ def inspect_project(path: str) -> dict:
 
 
 @tool
-def set_project_settings(path: str, settings: dict[str, Any], filament_slot: int | None = None) -> dict:
+def set_project_settings(path: str, settings: dict[str, Any], filament_slot: int | None = None,
+                         show_in_app: bool = False) -> dict:
     """Change any global slicer setting in a project, e.g. {"layer_height": 0.12, "wall_loops": 3,
     "sparse_infill_density": "25%", "sparse_infill_pattern": "gyroid", "enable_support": true,
     "support_type": "tree(auto)", "brim_type": "outer_only", "curr_bed_type": "Textured PEI Plate",
     "enable_prime_tower": true}. For per-filament keys (nozzle_temperature, filament_flow_ratio, ...)
-    pass filament_slot to change only that slot. Use get_preset to discover key names/values."""
+    pass filament_slot to change only that slot. Use get_preset to discover key names/values.
+    show_in_app: also load the result into the open Bambu Studio window (Windows app bridge)."""
     p = Project(_path(path))
     changed = p.set_project_settings(settings, filament_slot)
     p.save()
-    return {"changed": changed, "note": "re-slice to apply" if p.is_sliced else None}
+    return _maybe_show({"changed": changed, "note": "re-slice to apply" if p.is_sliced else None}, p.path, show_in_app)
 
 
 @tool
-def set_object_settings(path: str, object: str, settings: dict[str, Any], part: str | None = None) -> dict:
+def set_object_settings(path: str, object: str, settings: dict[str, Any], part: str | None = None,
+                        show_in_app: bool = False) -> dict:
     """Per-object (or per-part) setting overrides, e.g. {"sparse_infill_density": "40%",
     "wall_loops": 4, "enable_support": 1}. Pass a value of null to remove an override.
-    `object` is the numeric id or name from inspect_project."""
+    `object` is the numeric id or name from inspect_project.
+    show_in_app: also load the result into the open Bambu Studio window (Windows app bridge)."""
     p = Project(_path(path))
     res = p.set_object_settings(object, settings, part)
     p.save()
-    return {"object_overrides": res}
+    return _maybe_show({"object_overrides": res}, p.path, show_in_app)
 
 
 @tool
-def assign_filament(path: str, object: str, filament_slot: int, part: str | None = None) -> dict:
-    """Assign a filament slot (color) to a whole object, or to one part of a multi-part object."""
+def assign_filament(path: str, object: str, filament_slot: int, part: str | None = None,
+                    show_in_app: bool = False) -> dict:
+    """Assign a filament slot (color) to a whole object, or to one part of a multi-part object.
+    show_in_app: also load the result into the open Bambu Studio window (Windows app bridge)."""
     p = Project(_path(path))
     n = len(p.filaments())
     if filament_slot < 1 or (n and filament_slot > n):
         raise ValueError(f"filament_slot must be 1..{n}. Add slots with set_filament_presets.")
     res = p.set_object_filament(object, filament_slot, part)
     p.save()
-    return res
+    return _maybe_show(res, p.path, show_in_app)
 
 
 @tool
-def set_filament_colors(path: str, colors: dict[str, str]) -> list[dict]:
-    """Set filament slot colors, e.g. {"1": "#FFFFFF", "2": "red"}. Extends the slot list if needed."""
+def set_filament_colors(path: str, colors: dict[str, str], show_in_app: bool = False) -> list[dict] | dict:
+    """Set filament slot colors, e.g. {"1": "#FFFFFF", "2": "red"}. Extends the slot list if needed.
+    show_in_app: also load the result into the open Bambu Studio window (Windows app bridge)."""
     p = Project(_path(path))
     res = p.set_filament_colors({int(k): normalize_color(v) for k, v in colors.items()})
     p.save()
-    return res
+    return _maybe_show(res, p.path, show_in_app)
 
 
 @tool
@@ -253,21 +284,24 @@ def apply_presets(path: str, printer_preset: str | None = None, process_preset: 
 def transform_object(path: str, object: str, rotate_x: float = 0, rotate_y: float = 0, rotate_z: float = 0,
                      scale: float | None = None, move_x: float = 0, move_y: float = 0,
                      center_x: float | None = None, center_y: float | None = None,
-                     drop_to_bed: bool = True, instance: int = 0) -> dict:
+                     drop_to_bed: bool = True, instance: int = 0, show_in_app: bool = False) -> dict:
     """Rotate (degrees, about the object's center), scale (factor), and move (mm) one object.
     center_x/center_y place the object's center at absolute bed coordinates. The object is dropped
-    onto the bed afterwards unless drop_to_bed is false."""
+    onto the bed afterwards unless drop_to_bed is false.
+    show_in_app: also load the result into the open Bambu Studio window (Windows app bridge)."""
     p = Project(_path(path))
     res = p.transform_object(object, rotate_x=rotate_x, rotate_y=rotate_y, rotate_z=rotate_z, scale=scale,
                              move_x=move_x, move_y=move_y, center_x=center_x, center_y=center_y,
                              drop_to_bed=drop_to_bed, instance=instance)
     p.save()
-    return res
+    return _maybe_show(res, p.path, show_in_app)
 
 
 @tool
-def orient_and_arrange(path: str, orient: bool = True, arrange: bool = True, allow_rotations: bool = False) -> dict:
-    """Run Bambu Studio's auto-orient and/or auto-arrange on an existing project."""
+def orient_and_arrange(path: str, orient: bool = True, arrange: bool = True, allow_rotations: bool = False,
+                       show_in_app: bool = False) -> dict:
+    """Run Bambu Studio's auto-orient and/or auto-arrange on an existing project.
+    show_in_app: also load the result into the open Bambu Studio window (Windows app bridge)."""
     src = _path(path)
     before = Project(src).object_overrides()
     res = SLICER.reprocess(src, src, orient=orient, arrange=arrange, allow_rotations=allow_rotations)
@@ -275,7 +309,8 @@ def orient_and_arrange(path: str, orient: bool = True, arrange: bool = True, all
         p = Project(src)
         if p.prune_object_settings(keep=before):
             p.save()
-    return {"cli": res.as_dict(), "objects": Project(src).objects() if res.ok else None}
+    out = {"cli": res.as_dict(), "objects": Project(src).objects() if res.ok else None}
+    return _maybe_show(out, src, show_in_app and res.ok)
 
 
 @tool
@@ -314,9 +349,10 @@ def preview_plate(path: str, plate: int = 1):
 
 @tool
 def slice_project(path: str, plate: int = 0, output: str | None = None,
-                  settings: dict[str, Any] | None = None) -> dict:
+                  settings: dict[str, Any] | None = None, show_in_app: bool = False) -> dict:
     """Slice a project (plate 0 = all plates) into a .gcode.3mf ready to print. Returns print time,
-    filament usage (g / m per slot), and warnings per plate. Optional one-off setting overrides."""
+    filament usage (g / m per slot), and warnings per plate. Optional one-off setting overrides.
+    show_in_app: also load the sliced file into the open Bambu Studio window."""
     src = _path(path)
     work_src = src
     if settings:
@@ -333,7 +369,7 @@ def slice_project(path: str, plate: int = 0, output: str | None = None,
     if res.ok:
         result["output"] = str(out)
         result["plates"] = Project(out).slice_info()
-    return result
+    return _maybe_show(result, out, show_in_app and res.ok)
 
 
 # =============================================================================== printer
@@ -487,11 +523,14 @@ def upload_to_printer(local_path: str, remote_name: str | None = None, printer: 
 def start_print(path: str, plate: int = 1, ams_mapping: list[int] | None = None, use_ams: bool = True,
                 timelapse: bool = False, bed_leveling: bool = True, flow_calibration: bool = True,
                 vibration_calibration: bool = True, already_on_printer: bool = False,
-                printer: str | None = None) -> dict:
+                printer: str | None = None, confirm: bool = False) -> dict:
     """Start a print. `path` is a local .3mf/.gcode.3mf (sliced automatically if needed).
 
-    Normal mode (default, no Developer Mode): the sliced file is handed to Bambu Connect (or Bambu Studio)
-    with the job loaded; the user presses Print there. Developer mode: uploads over LAN and starts directly;
+    Normal mode (default, no Developer Mode): if Bambu Studio is running with "Allow only one instance" on,
+    the sliced file is loaded into it and its print dialog is opened and read; with confirm=False the dialog
+    is closed again so you can show the user the details, and confirm=True presses Send (only after the user
+    explicitly says to print). Otherwise the file is handed to Bambu Connect (or Bambu Studio) and the user
+    presses Print there. Developer mode: uploads over LAN and starts directly;
     ams_mapping = one entry per filament slot -> tray (AMS1 0-3, AMS2 4-7, external 254, -1 unused),
     omitted = auto-match by type and nearest color. ALWAYS confirm with the user first."""
     pc = CFG.printer(printer) if CFG.printers else None
@@ -523,6 +562,14 @@ def start_print(path: str, plate: int = 1, ams_mapping: list[int] | None = None,
     if info:
         notes["plate"] = {k: info[k] for k in ("print_time", "weight_g", "filaments")}
 
+    if not developer and _app_bridge_ready():
+        # Through the running Bambu Studio (cloud-connected): load, open the print dialog, send only if confirmed.
+        shown = APP.show(src, on_unsaved="cancel")
+        notes["app"] = shown
+        if not shown.get("shown"):
+            return notes
+        notes["print"] = APP.print_job(confirm=confirm)
+        return notes
     if not developer:
         if pc is not None and use_ams:
             try:  # suggest which AMS trays to pick in Connect
@@ -547,6 +594,51 @@ def start_print(path: str, plate: int = 1, ams_mapping: list[int] | None = None,
                          md5=up["md5"])
     notes.update(started=remote, plate=plate, ams_mapping=ams_mapping, result=check_response(resp, "project_file", pc.mode))
     return notes
+
+
+# =============================================================================== Bambu Studio app bridge
+@tool
+def show_in_app(path: str, on_unsaved: Literal["cancel", "save", "discard"] = "cancel") -> dict:
+    """Load a project / sliced file into the open Bambu Studio window (starts the app if needed), so the
+    user sees it there. Needs Bambu Studio's Preferences -> "Allow only one instance" on.
+    If the app asks about unsaved changes in the currently open project, on_unsaved decides:
+    "cancel" (default: nothing is lost, you are told so) / "save" / "discard". Ask the user before
+    choosing "discard"."""
+    return APP.show(_path(path), on_unsaved=on_unsaved)
+
+
+@tool
+def app_switch_tab(tab: Literal["Prepare", "Preview", "Device", "Project", "Calibration", "Filament Manager"]) -> dict:
+    """Switch the Bambu Studio window to a tab."""
+    return APP.switch_tab(tab)
+
+
+@tool
+def app_slice() -> dict:
+    """Press "Slice plate" in Bambu Studio and wait until slicing finishes (the app switches to Preview).
+    Slice numbers are drawn in the 3D view; use slice_project / inspect_project on the file for time and grams."""
+    return APP.slice()
+
+
+@tool
+def app_status() -> dict:
+    """Printer status as shown in Bambu Studio's Device tab (works without Developer Mode, through the app's
+    cloud connection): job name, state, progress %, layer, time left, weight, temperatures. Returns to the
+    tab that was open before."""
+    return APP.status()
+
+
+@tool
+def app_print(confirm: bool = False) -> dict:
+    """Press "Print plate" in Bambu Studio and read the "Send print job" dialog (job, time, weight, printer,
+    options). With confirm=False (default) the dialog is closed again without printing: show the details to
+    the user. Only call with confirm=True after the user has explicitly told you to start this print; it
+    presses Send and the printer starts."""
+    return APP.print_job(confirm=confirm)
+
+
+def _app_bridge_ready() -> bool:
+    return appbridge.available() and appbridge.single_instance_enabled(CFG.bambu_data_dir) is True and APP.running()
 
 
 @tool

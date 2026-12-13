@@ -1,4 +1,4 @@
-# bambustudio-mcp
+﻿# bambustudio-mcp
 
 MCP server that lets Claude (or any MCP client) import, orient, color, configure, slice and print on
 Bambu Lab printers **without clicking through the Bambu Studio GUI**.
@@ -9,7 +9,7 @@ Bambu Lab printers **without clicking through the Bambu Studio GUI**.
   (:990) to upload files, and the camera stream for snapshots. One connection is kept open, so status
   calls return instantly.
 
-## Tools (39)
+## Tools (44)
 
 | Area | Tools |
 | --- | --- |
@@ -22,11 +22,12 @@ Bambu Lab printers **without clicking through the Bambu Studio GUI**.
 | Printer | `printer_status`, `printer_raw_state`, `set_temperature`, `set_fan`, `set_light`, `send_gcode`, `home_axes`, `jog`, `run_calibration`, `clear_print_error`, `camera_snapshot` |
 | AMS | `ams_status`, `ams_load_filament`, `ams_unload_filament`, `set_ams_tray` |
 | SD card | `list_printer_files`, `upload_to_printer`, `delete_printer_file` |
+| Bambu Studio app (Windows) | `show_in_app`, `app_switch_tab`, `app_slice`, `app_status`, `app_print` |
 
 Typical conversation: *"Print the bracket.stl and lid.stl on the X1C, bracket in black PETG and the lid in
 white PLA, 0.16 mm layers, 25% gyroid infill, supports on the bracket only."* Claude runs
-`create_project` → `assign_filament` / `set_filament_colors` → `set_project_settings` /
-`set_object_settings` → `slice_project` → `start_print` (after asking you).
+`create_project` â†’ `assign_filament` / `set_filament_colors` â†’ `set_project_settings` /
+`set_object_settings` â†’ `slice_project` â†’ `start_print` (after asking you).
 
 ## Requirements
 
@@ -51,6 +52,35 @@ Bambu's Authorization Control firmware only accepts control commands from Bambu'
 Developer Mode is on, so `normal` hands the final click to Bambu Connect, Bambu's official route for
 third-party tools. Install it from https://bambulab.com/en/software/bambu-connect for the smoothest flow.
 
+### Bambu Studio app bridge (normal mode, Windows)
+
+If your PC can't reach the printer over the LAN (different network, VPN, locked-down firmware), the
+MCP can work **through the running Bambu Studio app**, which is already connected to the printer via the
+Bambu cloud. It drives the app window with Windows UI Automation (finds controls by name, clicks them):
+
+| Tool | What it does in Bambu Studio |
+| --- | --- |
+| `show_in_app(path)` | Loads a project / sliced file into the open window. Every edit tool also takes `show_in_app=true` to do this after the change. |
+| `app_switch_tab(tab)` | Prepare / Preview / Device / Project / Calibration / Filament Manager |
+| `app_slice()` | Presses **Slice plate** and waits until slicing finishes |
+| `app_status()` | Reads the **Device** tab: job, state, progress %, layer, time left, weight, temperatures |
+| `app_print(confirm=False)` | Presses **Print plate**, reads the *Send print job* dialog (job, time, weight, printer, options) and closes it. `confirm=True` presses **Send**: Claude only does this after you say so. |
+
+`start_print` uses this path automatically in normal mode when Bambu Studio is running with single
+instance on (`confirm=true` to actually send).
+
+Requirements and limits:
+
+* **Preferences â†’ "Allow only one instance" must be on** in Bambu Studio. Otherwise opening a file starts a
+  second Bambu Studio window, and `show_in_app` refuses and tells you to turn it on.
+* If the open project has unsaved changes, Bambu Studio asks first; `show_in_app` cancels by default (nothing
+  is lost) and reports it, so Claude can ask whether to save or discard.
+* Each action brings Bambu Studio to the front and uses the mouse for a moment (the pointer is put back).
+* Not readable from the app (drawn by the app itself): the 3D view, slice results in Preview (use
+  `slice_project` / `inspect_project`), the object list, filament colours, the AMS display, fan readouts,
+  and the filament-to-AMS mapping in the print dialog. Heater labels in `app_status` are by position.
+* Changing presets or individual settings is done on the project file (CLI), not by clicking in the app.
+
 ## Install
 
 ```powershell
@@ -64,7 +94,7 @@ py -m venv .venv
 
 Create `%USERPROFILE%\.bambustudio-mcp\config.json` (macOS/Linux: `~/.bambustudio-mcp/config.json`).
 Copy `config.example.json` and fill in your printer's details. IP, serial and access code are on
-the printer screen (Settings → Network / Device).
+the printer screen (Settings â†’ Network / Device).
 
 ```json
 {
@@ -109,7 +139,7 @@ claude mcp add bambustudio -s user -- C:\path\to\bambustudio-mcp\.venv\Scripts\p
 * `set_project_settings` accepts any key Bambu Studio uses; `get_preset` shows the key names and current values.
 * Face-painting (paint-by-color brush), modifiers and text/emboss still need the GUI. Per-object and
   per-part filament assignment work here.
-* `ams_mapping` maps each project filament slot to a tray: AMS1 = 0-3, AMS2 = 4-7, …, external spool = 254.
+* `ams_mapping` maps each project filament slot to a tray: AMS1 = 0-3, AMS2 = 4-7, â€¦, external spool = 254.
   `start_print` picks trays automatically (same type, closest color) and reports what it chose.
 * H2D dual-nozzle printers may need an explicit mapping; please report issues.
 
