@@ -9,7 +9,7 @@ Bambu Lab printers **without clicking through the Bambu Studio GUI**.
   (:990) to upload files, and the camera stream for snapshots. One connection is kept open, so status
   calls return instantly.
 
-## Tools (38)
+## Tools (39)
 
 | Area | Tools |
 | --- | --- |
@@ -18,7 +18,7 @@ Bambu Lab printers **without clicking through the Bambu Studio GUI**.
 | Colors & filaments | `set_filament_colors`, `assign_filament` (per object or part), `set_filament_presets` |
 | Settings | `set_project_settings` (any slicer key), `set_object_settings` (per object/part overrides), `set_plate_settings`, `apply_presets` |
 | Slicing | `slice_project` (time, grams and meters per filament, warnings) |
-| Printing | `start_print` (auto-slice, upload, auto AMS mapping), `print_control` (pause/resume/stop), `set_print_speed`, `skip_objects` |
+| Printing | `start_print` (auto-slice, then Bambu Connect hand-off or direct start), `open_in_bambu`, `print_control` (pause/resume/stop), `set_print_speed`, `skip_objects` |
 | Printer | `printer_status`, `printer_raw_state`, `set_temperature`, `set_fan`, `set_light`, `send_gcode`, `home_axes`, `jog`, `run_calibration`, `clear_print_error`, `camera_snapshot` |
 | AMS | `ams_status`, `ams_load_filament`, `ams_unload_filament`, `set_ams_tray` |
 | SD card | `list_printer_files`, `upload_to_printer`, `delete_printer_file` |
@@ -32,11 +32,24 @@ white PLA, 0.16 mm layers, 25% gyroid infill, supports on the bracket only."* Cl
 
 * Bambu Studio installed (Windows, macOS or Linux). Tested against 2.x.
 * Python 3.10+.
-* Printer reachable on your network with **LAN mode + Developer Mode** enabled
-  (printer screen → Settings → Network/LAN Only → Developer Mode). Firmware with Bambu's
-  "Authorization Control" only accepts third-party MQTT commands in Developer Mode. Note that
-  Developer Mode needs LAN Only mode, so the Bambu Handy app / cloud printing are off while it is on.
+* Printer on the same network as the PC. **No Developer Mode needed** (see "Printer modes").
 * For X1/H2-series camera snapshots: `ffmpeg` on PATH (`winget install ffmpeg`). P1/A1 cameras need nothing.
+
+## Printer modes
+
+Set `"mode"` per printer in the config.
+
+| | `normal` (default) | `developer` |
+| --- | --- | --- |
+| Printer setup | Unchanged: cloud, Handy app all keep working | LAN Only + Developer Mode on the printer |
+| Slicing, orienting, colors, settings | Yes | Yes |
+| Live status, progress, temps, AMS | Yes (read over LAN) | Yes |
+| Start a print | Sliced job opens in **Bambu Connect** (or Bambu Studio); you press Print | Fully automatic upload + start |
+| Pause/stop, speed, temps, fans, light, G-code | Firmware refuses (tool says so) | Yes |
+
+Bambu's Authorization Control firmware only accepts control commands from Bambu's own apps unless
+Developer Mode is on, so `normal` hands the final click to Bambu Connect, Bambu's official route for
+third-party tools. Install it from https://bambulab.com/en/software/bambu-connect for the smoothest flow.
 
 ## Install
 
@@ -56,7 +69,7 @@ the printer screen (Settings → Network / Device).
 ```json
 {
   "printers": {
-    "x1c": {"ip": "192.168.1.50", "serial": "00M00A000000000", "access_code": "12345678", "model": "X1C"}
+    "x1c": {"ip": "192.168.1.50", "serial": "00M00A000000000", "access_code": "12345678", "model": "X1C", "mode": "normal"}
   },
   "default_printer": "x1c",
   "work_dir": "C:/Users/you/BambuMCP"

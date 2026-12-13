@@ -24,7 +24,8 @@ from .ams import auto_map
 from .config import load_config
 from .ftps import PrinterFTP
 from .presets import default_library
-from .printer import FAN_INDEX, SPEED_LEVELS, PrinterPool
+from .handoff import bambu_connect_installed, send_to_bambu_app
+from .printer import FAN_INDEX, SPEED_LEVELS, PrinterPool, check_response
 from .slicer import Slicer, keep_colors_after
 from .threemf import Project, normalize_color
 
@@ -40,9 +41,11 @@ Bambu Lab printing toolkit. Typical flow:
    set_project_settings / set_object_settings for any slicer setting (layer_height, sparse_infill_density,
    wall_loops, enable_support, support_type, brim_type, ...). preview_plate to look at it.
 4. slice_project -> .gcode.3mf with time/weight per plate.
-5. printer_status + ams_status, then start_print(project) which uploads over LAN and maps filaments to
-   AMS trays automatically (check the mapping it reports).
-While printing: printer_status, camera_snapshot, print_control(pause/resume/stop), set_print_speed, etc.
+5. printer_status + ams_status, then start_print(project). In normal mode (default) this hands the sliced
+   job to Bambu Connect / Bambu Studio and the user presses Print there; tell them which AMS trays it
+   suggests. In developer mode it uploads and starts directly.
+While printing: printer_status, camera_snapshot. Control tools (pause/stop/speed/temps/fans/light/gcode)
+only work when the printer is in Developer Mode; in normal mode they report that the printer refused.
 Always confirm with the user before start_print or stop.
 """
 
@@ -100,7 +103,8 @@ def get_setup_info() -> dict:
     return {
         "version": __version__,
         "config_file": str(CFG.config_path),
-        "printers": {n: {"ip": p.ip, "serial": p.serial, "model": p.model} for n, p in CFG.printers.items()},
+        "printers": {n: {"ip": p.ip, "serial": p.serial, "model": p.model, "mode": p.mode} for n, p in CFG.printers.items()},
+        "bambu_connect_installed": bambu_connect_installed(),
         "default_printer": CFG.default_printer,
         "bambu_studio_path": CFG.bambu_studio_path,
         "bambu_data_dir": CFG.bambu_data_dir,
@@ -326,6 +330,11 @@ def _printer(name: str | None):
     return POOL.get(name)
 
 
+def _send(printer: str | None, label: str, call) -> dict:
+    p = _printer(printer)
+    return check_response(call(p), label, p.cfg.mode)
+
+
 @tool
 def printer_status(printer: str | None = None) -> dict:
     """Live printer status: state, job, progress, remaining time, layer, temps, fans, speed, AMS, errors."""
@@ -345,22 +354,20 @@ def printer_raw_state(printer: str | None = None, keys: list[str] | None = None)
 @tool
 def print_control(action: Literal["pause", "resume", "stop"], printer: str | None = None) -> dict:
     """Pause, resume, or stop (cancel) the current print. Confirm with the user before stop."""
-    p = _printer(printer)
-    resp = {"pause": p.pause, "resume": p.resume, "stop": p.stop}[action]()
-    return {"sent": action, "response": resp}
+    return _send(printer, action, lambda p: {"pause": p.pause, "resume": p.resume, "stop": p.stop}[action]())
 
 
 @tool
 def set_print_speed(level: Literal["silent", "standard", "sport", "ludicrous"], printer: str | None = None) -> dict:
     """Change the speed profile of the running print."""
-    return {"response": _printer(printer).set_speed(SPEED_LEVELS[level])}
+    return _send(printer, f"speed {level}", lambda p: p.set_speed(SPEED_LEVELS[level]))
 
 
 @tool
 def set_temperature(heater: Literal["nozzle", "bed"], celsius: int, printer: str | None = None) -> dict:
     """Set nozzle or bed target temperature (0 to turn off)."""
     code = f"M104 S{celsius}" if heater == "nozzle" else f"M140 S{celsius}"
-    return {"gcode": code, "response": _printer(printer).gcode(code)}
+    return _send(printer, code, lambda p: p.gcode(code))
 
 
 @tool
@@ -368,33 +375,33 @@ def set_fan(fan: Literal["part", "aux", "chamber"], percent: int, printer: str |
     """Set a fan speed in percent (part cooling, auxiliary, chamber)."""
     pwm = max(0, min(255, round(percent * 255 / 100)))
     code = f"M106 P{FAN_INDEX[fan]} S{pwm}"
-    return {"gcode": code, "response": _printer(printer).gcode(code)}
+    return _send(printer, code, lambda p: p.gcode(code))
 
 
 @tool
 def set_light(on: bool, light: Literal["chamber_light", "work_light", "chamber_light2"] = "chamber_light",
               printer: str | None = None) -> dict:
     """Turn the chamber (or work) light on/off."""
-    return {"response": _printer(printer).set_light(light, on)}
+    return _send(printer, f"{light} {'on' if on else 'off'}", lambda p: p.set_light(light, on))
 
 
 @tool
 def send_gcode(gcode: str, printer: str | None = None) -> dict:
     """Send raw G-code lines (newline separated). Use with care; do not move axes while printing."""
-    return {"response": _printer(printer).gcode(gcode)}
+    return _send(printer, "gcode", lambda p: p.gcode(gcode))
 
 
 @tool
 def home_axes(printer: str | None = None) -> dict:
     """Home all axes (G28). Only when idle."""
-    return {"response": _printer(printer).gcode("G28")}
+    return _send(printer, "G28", lambda p: p.gcode("G28"))
 
 
 @tool
 def jog(axis: Literal["X", "Y", "Z"], distance_mm: float, feedrate: int = 3000, printer: str | None = None) -> dict:
     """Move an axis relative to its current position. Only when idle and homed."""
     code = f"G91\nG1 {axis}{distance_mm} F{feedrate}\nG90"
-    return {"response": _printer(printer).gcode(code)}
+    return _send(printer, code, lambda p: p.gcode(code))
 
 
 @tool
@@ -406,13 +413,13 @@ def ams_status(printer: str | None = None) -> dict:
 @tool
 def ams_load_filament(tray: int, nozzle_temp: int = 220, printer: str | None = None) -> dict:
     """Load filament from a tray. tray = global index (AMS1 slots 0-3, AMS2 slots 4-7, ...; 254 = external)."""
-    return {"response": _printer(printer).ams_change_filament(tray, nozzle_temp, nozzle_temp)}
+    return _send(printer, f"load tray {tray}", lambda p: p.ams_change_filament(tray, nozzle_temp, nozzle_temp))
 
 
 @tool
 def ams_unload_filament(nozzle_temp: int = 220, printer: str | None = None) -> dict:
     """Unload the currently loaded filament."""
-    return {"response": _printer(printer).ams_change_filament(255, nozzle_temp, nozzle_temp)}
+    return _send(printer, "unload", lambda p: p.ams_change_filament(255, nozzle_temp, nozzle_temp))
 
 
 @tool
@@ -422,21 +429,21 @@ def set_ams_tray(ams_id: int, slot: int, filament_type: str, color: str, nozzle_
     external spool). filament_id is the Bambu code (e.g. GFA00 for Bambu PLA Basic) if known."""
     rgba = normalize_color(color).lstrip("#")
     rgba = (rgba + "FF")[:8]
-    return {"response": _printer(printer).ams_set_filament(ams_id, slot, filament_type, rgba, nozzle_temp_min,
-                                                            nozzle_temp_max, filament_id)}
+    return _send(printer, "ams_filament_setting", lambda p: p.ams_set_filament(
+        ams_id, slot, filament_type, rgba, nozzle_temp_min, nozzle_temp_max, filament_id))
 
 
 @tool
 def skip_objects(object_ids: list[int], printer: str | None = None) -> dict:
     """Skip objects in the running print (ids are the identify_id values from inspect_project slice_info)."""
-    return {"response": _printer(printer).skip_objects(object_ids)}
+    return _send(printer, "skip_objects", lambda p: p.skip_objects(object_ids))
 
 
 @tool
 def run_calibration(bed_leveling: bool = True, vibration: bool = False, motor_noise: bool = False,
                     printer: str | None = None) -> dict:
     """Start printer self-calibration routines."""
-    return {"response": _printer(printer).calibrate(bed_leveling, vibration, motor_noise)}
+    return _send(printer, "calibration", lambda p: p.calibrate(bed_leveling, vibration, motor_noise))
 
 
 @tool
@@ -470,45 +477,71 @@ def start_print(path: str, plate: int = 1, ams_mapping: list[int] | None = None,
                 timelapse: bool = False, bed_leveling: bool = True, flow_calibration: bool = True,
                 vibration_calibration: bool = True, already_on_printer: bool = False,
                 printer: str | None = None) -> dict:
-    """Start a print. `path` is a local .3mf/.gcode.3mf (sliced automatically if needed, then uploaded),
-    or a file name already on the SD card with already_on_printer=true.
-    ams_mapping: one entry per project filament slot -> tray global index (AMS1 0-3, AMS2 4-7, external 254,
-    -1 unused). Omit to auto-match by filament type and nearest color. ALWAYS confirm with the user first."""
-    pc = CFG.printer(printer)
-    p = POOL.get(printer)
+    """Start a print. `path` is a local .3mf/.gcode.3mf (sliced automatically if needed).
+
+    Normal mode (default, no Developer Mode): the sliced file is handed to Bambu Connect (or Bambu Studio)
+    with the job loaded; the user presses Print there. Developer mode: uploads over LAN and starts directly;
+    ams_mapping = one entry per filament slot -> tray (AMS1 0-3, AMS2 4-7, external 254, -1 unused),
+    omitted = auto-match by type and nearest color. ALWAYS confirm with the user first."""
+    pc = CFG.printer(printer) if CFG.printers else None
+    developer = pc is not None and pc.mode == "developer"
     notes: dict[str, Any] = {}
-    md5 = ""
     if already_on_printer:
+        if not developer:
+            raise ValueError("Starting files already on the SD card needs Developer Mode; start it from the printer screen.")
         remote = path.lstrip("/")
         if ams_mapping is None and use_ams:
             raise ValueError("Pass ams_mapping explicitly for files already on the printer.")
-    else:
-        src = _path(path)
+        resp = POOL.get(printer).start_print(remote, plate, use_ams=use_ams, ams_mapping=ams_mapping or [],
+                                             timelapse=timelapse, bed_leveling=bed_leveling,
+                                             flow_cali=flow_calibration, vibration_cali=vibration_calibration)
+        notes.update(started=remote, plate=plate, result=check_response(resp, "project_file", "developer"))
+        return notes
+
+    src = _path(path)
+    proj = Project(src)
+    if not proj.is_sliced or f"Metadata/plate_{plate}.gcode" not in proj.names():
+        out = _out_path(src, None, ".gcode.3mf")
+        res = SLICER.slice(src, out, plate=plate)
+        if not res.ok:
+            return {"error": "slicing failed", "cli": res.as_dict()}
+        src = out
         proj = Project(src)
-        if not proj.is_sliced or f"Metadata/plate_{plate}.gcode" not in proj.names():
-            out = _out_path(src, None, ".gcode.3mf")
-            res = SLICER.slice(src, out, plate=plate)
-            if not res.ok:
-                return {"error": "slicing failed", "cli": res.as_dict()}
-            src = out
-            proj = Project(src)
-            notes["sliced"] = str(src)
-        info = next((pl for pl in proj.slice_info() if pl["plate"] == plate), None)
-        if info:
-            notes["plate"] = {k: info[k] for k in ("print_time", "weight_g", "filaments")}
-        if use_ams and ams_mapping is None:
-            used = info["filaments"] if info else proj.filaments()
-            ams_mapping, explanation = auto_map(used, p.ams_summary())
-            notes["ams_mapping_explained"] = explanation
-        remote = src.name.replace(" ", "_")
-        up = PrinterFTP(pc).upload(src, remote)
-        md5 = up["md5"]
-        notes["uploaded"] = up
+        notes["sliced"] = str(src)
+    info = next((pl for pl in proj.slice_info() if pl["plate"] == plate), None)
+    if info:
+        notes["plate"] = {k: info[k] for k in ("print_time", "weight_g", "filaments")}
+
+    if not developer:
+        if pc is not None and use_ams:
+            try:  # suggest which AMS trays to pick in Connect
+                mapping, explanation = auto_map(info["filaments"] if info else proj.filaments(),
+                                                POOL.get(printer).ams_summary())
+                notes["suggested_ams_trays"] = explanation
+            except Exception as e:  # status is optional here
+                notes["ams_note"] = f"could not read AMS: {e}"
+        notes.update(send_to_bambu_app(src, CFG.bambu_studio_path))
+        return notes
+
+    p = POOL.get(printer)
+    if use_ams and ams_mapping is None:
+        used = info["filaments"] if info else proj.filaments()
+        ams_mapping, explanation = auto_map(used, p.ams_summary())
+        notes["ams_mapping_explained"] = explanation
+    remote = src.name.replace(" ", "_")
+    up = PrinterFTP(pc).upload(src, remote)
+    notes["uploaded"] = up
     resp = p.start_print(remote, plate, use_ams=use_ams, ams_mapping=ams_mapping or [], timelapse=timelapse,
                          bed_leveling=bed_leveling, flow_cali=flow_calibration, vibration_cali=vibration_calibration,
-                         md5=md5)
-    notes.update(started=remote, plate=plate, ams_mapping=ams_mapping, response=resp)
+                         md5=up["md5"])
+    notes.update(started=remote, plate=plate, ams_mapping=ams_mapping, result=check_response(resp, "project_file", pc.mode))
     return notes
+
+
+@tool
+def open_in_bambu(path: str, app: Literal["connect", "studio"] = "connect") -> dict:
+    """Open a project or sliced file in Bambu Connect (to print) or Bambu Studio (to review/edit in the GUI)."""
+    return send_to_bambu_app(_path(path), CFG.bambu_studio_path, prefer=app)
 
 
 @tool

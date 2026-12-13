@@ -60,3 +60,16 @@ def test_start_print_payload(monkeypatch):
     assert cmd["param"] == "Metadata/plate_2.gcode"
     assert cmd["url"] == "file:///sdcard/my part.gcode.3mf"
     assert cmd["ams_mapping"] == [1, -1] and cmd["use_ams"] is True
+
+
+def test_check_response_and_handoff_url():
+    import pytest
+    from bambustudio_mcp.handoff import bambu_connect_url
+    from bambustudio_mcp.printer import CommandRejected, check_response
+
+    assert check_response({"result": "success"}, "pause", "normal")["acknowledged"]
+    assert not check_response(None, "pause", "normal")["acknowledged"]
+    with pytest.raises(CommandRejected):
+        check_response({"result": "fail", "reason": "no permission"}, "pause", "normal")
+    url = bambu_connect_url("/tmp/my cube.gcode.3mf")
+    assert url == "bambu-connect://import-file?path=%2Ftmp%2Fmy%20cube.gcode.3mf&name=my%20cube&version=1.0.0"

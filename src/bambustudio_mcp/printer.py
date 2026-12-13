@@ -59,6 +59,33 @@ def fan_percent(raw: Any) -> int | None:
     return round(v / 15 * 100)
 
 
+class CommandRejected(RuntimeError):
+    pass
+
+
+NORMAL_MODE_HINT = (
+    "The printer did not accept this command. In normal (non-Developer) mode Bambu firmware only accepts "
+    "control commands from Bambu's own apps. Use Bambu Studio / Handy / Connect for this, or enable "
+    "LAN Only + Developer Mode and set \"mode\": \"developer\" in the config."
+)
+
+
+def check_response(resp: dict | None, command: str, mode: str) -> dict:
+    """Turn printer replies into clear results. Raises CommandRejected on explicit failure."""
+    if resp is None:
+        return {
+            "sent": command,
+            "acknowledged": False,
+            "note": "No acknowledgement from the printer. " + (NORMAL_MODE_HINT if mode != "developer" else
+                    "It may still have applied it; check printer_status."),
+        }
+    result = str(resp.get("result", "")).lower()
+    if result in ("fail", "failed", "error") or resp.get("err_code") or resp.get("reason") in ("auth", "unauthorized"):
+        raise CommandRejected(f"{command} rejected by printer: {resp.get('reason') or resp.get('err_code') or resp}. "
+                              + (NORMAL_MODE_HINT if mode != "developer" else ""))
+    return {"sent": command, "acknowledged": True, "result": resp.get("result", "ok")}
+
+
 class BambuPrinter:
     def __init__(self, cfg: PrinterConfig):
         self.cfg = cfg

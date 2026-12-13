@@ -40,6 +40,11 @@ class PrinterConfig:
     file_url_prefix: str = "file:///sdcard/"
     # "auto" | "rtsp" (X1/H2/P2 series) | "tcp" (P1/A1 series, port 6000 jpeg stream)
     camera: str = "auto"
+    # "normal": printer stays in its normal cloud/LAN mode. Status is read over LAN; prints are
+    #           handed to Bambu Connect (or Bambu Studio) for a one-click confirm, because the
+    #           firmware rejects third-party print/control commands.
+    # "developer": printer is in LAN Only + Developer Mode; everything is sent directly.
+    mode: str = "normal"
 
 
 @dataclass
@@ -88,6 +93,7 @@ def load_config(path: Path | None = None) -> Config:
             model=str(p.get("model", "")),
             file_url_prefix=p.get("file_url_prefix", "file:///sdcard/"),
             camera=p.get("camera", "auto"),
+            mode=p.get("mode", "normal"),
         )
     if os.environ.get("BAMBU_IP") and os.environ.get("BAMBU_SERIAL") and os.environ.get("BAMBU_ACCESS_CODE"):
         cfg.printers["env"] = PrinterConfig(
@@ -96,6 +102,7 @@ def load_config(path: Path | None = None) -> Config:
             serial=os.environ["BAMBU_SERIAL"],
             access_code=os.environ["BAMBU_ACCESS_CODE"],
             model=os.environ.get("BAMBU_MODEL", ""),
+            mode=os.environ.get("BAMBU_MODE", "normal"),
         )
     cfg.default_printer = data.get("default_printer") or (next(iter(cfg.printers)) if cfg.printers else None)
     cfg.bambu_studio_path = os.environ.get("BAMBU_STUDIO_PATH") or data.get("bambu_studio_path") or find_bambu_studio()
