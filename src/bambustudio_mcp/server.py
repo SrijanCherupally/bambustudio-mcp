@@ -631,8 +631,8 @@ def app_slice(allow_foreground: bool = False) -> dict:
 @tool
 def app_status(allow_foreground: bool = False) -> dict:
     """Printer status as shown in Bambu Studio's Device tab (works without Developer Mode, through the app's
-    cloud connection): job name, state, progress %, layer, time left, weight, temperatures. Returns to the
-    tab that was open before.
+    cloud connection): job name, state, progress %, layer, time left, weight, temperatures. Read in
+    place from the app's Device page without switching tabs, so nothing changes on screen.
     allow_foreground: leave False. Only if a background click fails (the tool then says so) and the user
     agrees, pass True to let Bambu Studio come to the front and use the mouse briefly."""
     return APP.status(allow_foreground=allow_foreground)

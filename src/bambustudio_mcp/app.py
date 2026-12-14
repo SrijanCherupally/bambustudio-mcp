@@ -153,6 +153,215 @@ def _children(parent: int, class_name: str) -> list[int]:
     return found
 
 
+def _wtext(hwnd: int) -> str:
+    """Window text of another process's window (WM_GETTEXT; works for hidden windows too)."""
+    buf = ctypes.create_unicode_buffer(1024)
+    ctypes.windll.user32.GetWindowTextW(ctypes.c_void_p(hwnd), buf, 1024)
+    return buf.value
+
+
+def _wclass(hwnd: int) -> str:
+    cls = ctypes.create_unicode_buffer(64)
+    ctypes.windll.user32.GetClassNameW(ctypes.c_void_p(hwnd), cls, 64)
+    return cls.value
+
+
+def _shown_within(hwnd: int, top: int) -> bool:
+    """True if hwnd and its parents up to (not including) `top` all have the WS_VISIBLE style, i.e. it would
+    be on screen if `top` were shown. Lets us read a hidden tab page as the user would see it."""
+    u = ctypes.windll.user32
+    u.GetParent.restype = ctypes.c_void_p
+    h = hwnd
+    while h and h != top:
+        if not (u.GetWindowLongW(ctypes.c_void_p(h), -16) & 0x10000000):  # GWL_STYLE & WS_VISIBLE
+            return False
+        h = u.GetParent(ctypes.c_void_p(h))
+    return bool(h)
+
+
+def _ancestor(hwnd: int, levels: int) -> int:
+    u = ctypes.windll.user32
+    u.GetParent.restype = ctypes.c_void_p
+    for _ in range(levels):
+        hwnd = u.GetParent(ctypes.c_void_p(hwnd)) or 0
+    return hwnd
+
+
+def _rect(hwnd: int) -> tuple[int, int, int, int]:
+    rc = wintypes.RECT()
+    ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rc))
+    return rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top
+
+
+def _visibility_depth(hwnd: int, top: int) -> int:
+    """How many of hwnd's ancestors (below `top`) have WS_VISIBLE: the selected printer's page scores highest."""
+    u = ctypes.windll.user32
+    u.GetParent.restype = ctypes.c_void_p
+    n, h = 0, hwnd
+    while h and h != top:
+        if u.GetWindowLongW(ctypes.c_void_p(h), -16) & 0x10000000:
+            n += 1
+        h = u.GetParent(ctypes.c_void_p(h))
+    return n
+
+
+TEMP_LABELS = {1: ["nozzle"], 2: ["nozzle", "bed"], 3: ["nozzle", "bed", "chamber"],
+               4: ["nozzle_left", "nozzle_right", "bed", "chamber"]}
+
+
+def read_device_page(main: int) -> dict | None:
+    """Read Bambu Studio's Device tab from its native child windows, whichever tab is showing.
+    Returns None if the Device page isn't there."""
+    labels = [h for h in _children(main, "Static") if _wtext(h) == "Printing Progress"]
+    if not labels:
+        return None
+    label = max(labels, key=lambda h: _visibility_depth(h, main))
+    card, page = _ancestor(label, 2), _ancestor(label, 3)
+    if not card or not page:
+        return None
+    texts = [_wtext(h).strip() for h in _children(card, "Static") if _shown_within(h, card)]
+    texts = [t for t in texts if t and t != "Printing Progress"]
+    job = parse_progress(texts)
+    temps = []
+    for h in _children(page, "wxWindowNR"):
+        name = _wtext(h).strip()
+        if not re.fullmatch(r"-?\d+", name) or not _shown_within(h, page):
+            continue
+        edits = [e for e in _children(h, "Edit")]
+        if not edits:
+            continue
+        try:  # the edit's real value (its window text is only a placeholder)
+            target = _num(auto.ControlFromHandle(edits[0]).GetValuePattern().Value)
+        except Exception:
+            target = _num(_wtext(edits[0]).strip())
+        if not isinstance(target, (int, float)):
+            target = None
+        x, y, _, _ = _rect(h)
+        temps.append((y, x, int(name), target))
+    temps.sort()
+    labels_ = TEMP_LABELS.get(len(temps), [f"heater_{i + 1}" for i in range(len(temps))])
+    temperatures = {labels_[i]: {"current": cur, "target": tgt if tgt is not None else 0}
+                    for i, (_, _, cur, tgt) in enumerate(temps)}
+    return {"job": job, "temperatures": temperatures,
+            "note": "Read from Bambu Studio's Device tab. Heater labels are by position (best effort); "
+                    "AMS and fan readouts are not readable from the app."}
+
+
+class FocusGuard:
+    """While active, keep Bambu Studio out of the user's way:
+    * any dialog Bambu Studio opens (print dialog, "Drop project file", questions) is moved off-screen the
+      moment it appears, so it never pops up; it is still read and clicked there in the background;
+    * if Bambu Studio takes the foreground, the previous window gets it back immediately and Bambu Studio
+      goes behind everything.
+    Works with a WinEvent hook (out of context, own thread), so it reacts within milliseconds.
+    Dialogs still open when the guard ends (e.g. an error the user should see) are moved back on-screen,
+    without activating them."""
+
+    OFF = -32000
+
+    def __init__(self, pid: int, main_hwnd: int):
+        self.pid, self.main = pid, main_hwnd
+        self.user_fg = 0
+        self.moved: dict[int, tuple[int, int]] = {}
+        self.events = {"focus_returned": 0, "dialogs_hidden": 0}
+        self._thread_id = 0
+        self._ready = None
+
+    def _is_dialog(self, hwnd: int) -> bool:
+        u = ctypes.windll.user32
+        cls = ctypes.create_unicode_buffer(64)
+        u.GetClassNameW(ctypes.c_void_p(hwnd), cls, 64)
+        return cls.value == "#32770" and hwnd != self.main
+
+    def _hide(self, hwnd: int) -> None:
+        u = ctypes.windll.user32
+        if hwnd in self.moved or not self._is_dialog(hwnd):
+            return
+        rc = wintypes.RECT()
+        u.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rc))
+        if rc.left <= self.OFF + 100:
+            return
+        self.moved[hwnd] = (rc.left, rc.top)
+        u.SetWindowPos(ctypes.c_void_p(hwnd), None, self.OFF, self.OFF, 0, 0, 0x0001 | 0x0004 | 0x0010)
+        self.events["dialogs_hidden"] += 1
+
+    def _on_event(self, hook, event, hwnd, id_object, id_child, thread, time_ms):
+        if not hwnd or id_object != 0:  # OBJID_WINDOW only
+            return
+        try:
+            if _pid_of(hwnd) != self.pid:
+                if event == 3:  # the user moved to another window: that's the one to give focus back to
+                    self.user_fg = hwnd
+                return
+            u = ctypes.windll.user32
+            if event in (0x8002, 3):  # EVENT_OBJECT_SHOW / EVENT_SYSTEM_FOREGROUND
+                self._hide(hwnd)
+            if event == 3 and self.user_fg and u.IsWindow(ctypes.c_void_p(self.user_fg)):
+                u.SetWindowPos(ctypes.c_void_p(self.main), ctypes.c_void_p(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+                _force_foreground(self.user_fg)
+                self.events["focus_returned"] += 1
+        except Exception:
+            pass
+
+    def _run(self):
+        import threading
+        u = ctypes.windll.user32
+        self._thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+        proc = _WINEVENTPROC(self._on_event)
+        hooks = [u.SetWinEventHook(3, 3, None, proc, 0, 0, 0),  # foreground changes, all processes
+                 u.SetWinEventHook(0x8002, 0x8002, None, proc, self.pid, 0, 0)]  # windows shown by Bambu
+        self._ready.set()
+        msg = wintypes.MSG()
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u.TranslateMessage(ctypes.byref(msg))
+            u.DispatchMessageW(ctypes.byref(msg))
+        for h in hooks:
+            u.UnhookWinEvent(h)
+        del proc
+
+    def __enter__(self):
+        import threading
+        fg = ctypes.windll.user32.GetForegroundWindow()
+        self.user_fg = fg if fg and _pid_of(fg) != self.pid else 0
+        for h in _dialog_hwnds(self.main):  # dialogs already open
+            self._hide(h)
+        self._ready = threading.Event()
+        threading.Thread(target=self._run, daemon=True, name="bambu-focus-guard").start()
+        self._ready.wait(2)
+        return self
+
+    def __exit__(self, *exc):
+        u = ctypes.windll.user32
+        time.sleep(0.3)  # catch a late focus grab
+        if self._thread_id:
+            u.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)  # WM_QUIT
+        for hwnd, (x, y) in self.moved.items():
+            if u.IsWindow(ctypes.c_void_p(hwnd)) and u.IsWindowVisible(ctypes.c_void_p(hwnd)):
+                u.SetWindowPos(ctypes.c_void_p(hwnd), None, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010)
+        return False
+
+
+_WINEVENTPROC = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.DWORD, wintypes.HWND, wintypes.LONG,
+                                   wintypes.LONG, wintypes.DWORD, wintypes.DWORD) if IS_WINDOWS else None
+
+
+def _force_foreground(hwnd: int) -> None:
+    """Give the foreground back to the user's window. Windows only allows that from the process that got
+    the last input, so attach to the current foreground thread's input queue for the call."""
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    if u.GetForegroundWindow() == hwnd:
+        return
+    fg_thread = u.GetWindowThreadProcessId(ctypes.c_void_p(u.GetForegroundWindow()), None)
+    me = k.GetCurrentThreadId()
+    attached = bool(fg_thread) and fg_thread != me and u.AttachThreadInput(me, fg_thread, True)
+    try:
+        u.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(0), 0, 0, 0, 0, 0x0001 | 0x0002)  # HWND_TOP
+        u.SetForegroundWindow(ctypes.c_void_p(hwnd))
+    finally:
+        if attached:
+            u.AttachThreadInput(me, fg_thread, False)
+
+
 def _dialog_hwnds(owner: int) -> list[int]:
     """Visible top-level dialogs (#32770) owned by the main window."""
     user32 = ctypes.windll.user32
@@ -423,6 +632,13 @@ class BambuApp:
     def _reminimize(hwnd: int) -> None:
         ctypes.windll.user32.ShowWindow(ctypes.c_void_p(hwnd), 7)  # SW_SHOWMINNOACTIVE
 
+    def _guard(self, w):
+        if self.allow_foreground or w is None:
+            return contextmanager(lambda: (yield None))()
+        g = FocusGuard(w.ProcessId, w.NativeWindowHandle)
+        self.last_guard = g
+        return g
+
     @contextmanager
     def _session(self, allow_foreground: bool = False):
         with _com():
@@ -431,7 +647,8 @@ class BambuApp:
             w = self.window()
             was_min = self._unminimize(w)
             try:
-                yield w
+                with self._guard(w):
+                    yield w
             finally:
                 self.allow_foreground = old
                 if was_min:
@@ -452,7 +669,10 @@ class BambuApp:
         old = self.allow_foreground
         self.allow_foreground = allow_foreground
         try:
-            res = self._show(Path(path), on_unsaved, timeout)
+            with _com():
+                w0 = self.window(required=False) if IS_WINDOWS else None
+            with self._guard(w0):
+                res = self._show(Path(path), on_unsaved, timeout)
             with _com():
                 if self.window(required=False) is not None and self._keep_in_background(prev_fg, settle=0.3):
                     res["focus_restored"] = True
@@ -595,6 +815,15 @@ class BambuApp:
                     4: ["nozzle_left", "nozzle_right", "bed", "chamber"]}
 
     def status(self, return_to_previous: bool = True, allow_foreground: bool = False) -> dict:
+        """Read the Device tab. Normally read straight from its (hidden) native windows, so the app is not
+        touched at all: no tab switch, no click, no focus change. Only if that page doesn't exist yet
+        (Device tab never built) does it fall back to switching tabs in the background."""
+        with _com():
+            w = self.window()
+            out = read_device_page(w.NativeWindowHandle)
+        if out is not None:
+            out["method"] = "read in place (no tab switch)"
+            return out
         with self._session(allow_foreground) as w:
             prev_canvas = self._canvas_id(w)
             on_device = self._on_device(w)

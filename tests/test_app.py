@@ -33,6 +33,7 @@ def test_show_refuses_when_second_window_would_open(tmp_path, monkeypatch):
 
     monkeypatch.setattr(app, "_com", lambda: __import__("contextlib").nullcontext())
     monkeypatch.setattr(b, "window", lambda required=True: _W())
+    monkeypatch.setattr(b, "_guard", lambda w: __import__("contextlib").nullcontext())
     launched = []
     monkeypatch.setattr(app.subprocess, "Popen", lambda *a, **k: launched.append(a))
     res = b.show(f)
