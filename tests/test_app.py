@@ -1,3 +1,4 @@
+import sys
 import json
 
 from bambustudio_mcp import app
@@ -16,6 +17,7 @@ def test_single_instance_flag(tmp_path):
     assert app.single_instance_enabled(None) is None
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="uses Win32 APIs")
 def test_show_refuses_when_second_window_would_open(tmp_path, monkeypatch):
     data = _conf(tmp_path, False)
     exe = tmp_path / "bambu-studio.exe"
@@ -44,6 +46,7 @@ def test_parse_progress_from_device_tab():
     assert job["progress_percent"] == 100 and job["layer"] == "112/112" and job["time_left"] == "0min"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="uses Win32 APIs")
 def test_background_click_never_falls_back_to_foreground(monkeypatch):
     b = app.BambuApp(None, None)
     called = []
