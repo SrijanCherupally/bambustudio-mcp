@@ -598,43 +598,55 @@ def start_print(path: str, plate: int = 1, ams_mapping: list[int] | None = None,
 
 # =============================================================================== Bambu Studio app bridge
 @tool
-def show_in_app(path: str, on_unsaved: Literal["cancel", "save", "discard"] = "cancel") -> dict:
+def show_in_app(path: str, on_unsaved: Literal["cancel", "save", "discard"] = "cancel",
+                allow_foreground: bool = False) -> dict:
     """Load a project / sliced file into the open Bambu Studio window (starts the app if needed), so the
     user sees it there. Needs Bambu Studio's Preferences -> "Allow only one instance" on.
     If the app asks about unsaved changes in the currently open project, on_unsaved decides:
     "cancel" (default: nothing is lost, you are told so) / "save" / "discard". Ask the user before
-    choosing "discard"."""
-    return APP.show(_path(path), on_unsaved=on_unsaved)
+    choosing "discard". Runs in the background: if the app grabs the focus it is handed back.
+    allow_foreground: leave False. Only if a background click fails (the tool then says so) and the user
+    agrees, pass True to let Bambu Studio come to the front and use the mouse briefly."""
+    return APP.show(_path(path), on_unsaved=on_unsaved, allow_foreground=allow_foreground)
 
 
 @tool
-def app_switch_tab(tab: Literal["Prepare", "Preview", "Device", "Project", "Calibration", "Filament Manager"]) -> dict:
-    """Switch the Bambu Studio window to a tab."""
-    return APP.switch_tab(tab)
+def app_switch_tab(tab: Literal["Prepare", "Preview", "Device", "Project", "Calibration", "Filament Manager"],
+                   allow_foreground: bool = False) -> dict:
+    """Switch the Bambu Studio window to a tab, in the background (no focus or mouse use).
+    allow_foreground: leave False. Only if a background click fails (the tool then says so) and the user
+    agrees, pass True to let Bambu Studio come to the front and use the mouse briefly."""
+    return APP.switch_tab(tab, allow_foreground=allow_foreground)
 
 
 @tool
-def app_slice() -> dict:
+def app_slice(allow_foreground: bool = False) -> dict:
     """Press "Slice plate" in Bambu Studio and wait until slicing finishes (the app switches to Preview).
-    Slice numbers are drawn in the 3D view; use slice_project / inspect_project on the file for time and grams."""
-    return APP.slice()
+    Slice numbers are drawn in the 3D view; use slice_project / inspect_project on the file for time and grams.
+    allow_foreground: leave False. Only if a background click fails (the tool then says so) and the user
+    agrees, pass True to let Bambu Studio come to the front and use the mouse briefly."""
+    return APP.slice(allow_foreground=allow_foreground)
 
 
 @tool
-def app_status() -> dict:
+def app_status(allow_foreground: bool = False) -> dict:
     """Printer status as shown in Bambu Studio's Device tab (works without Developer Mode, through the app's
     cloud connection): job name, state, progress %, layer, time left, weight, temperatures. Returns to the
-    tab that was open before."""
-    return APP.status()
+    tab that was open before.
+    allow_foreground: leave False. Only if a background click fails (the tool then says so) and the user
+    agrees, pass True to let Bambu Studio come to the front and use the mouse briefly."""
+    return APP.status(allow_foreground=allow_foreground)
 
 
 @tool
-def app_print(confirm: bool = False) -> dict:
+def app_print(confirm: bool = False, allow_foreground: bool = False) -> dict:
     """Press "Print plate" in Bambu Studio and read the "Send print job" dialog (job, time, weight, printer,
     options). With confirm=False (default) the dialog is closed again without printing: show the details to
     the user. Only call with confirm=True after the user has explicitly told you to start this print; it
-    presses Send and the printer starts."""
-    return APP.print_job(confirm=confirm)
+    presses Send and the printer starts.
+    allow_foreground: leave False. Only if a background click fails (the tool then says so) and the user
+    agrees, pass True to let Bambu Studio come to the front and use the mouse briefly."""
+    return APP.print_job(confirm=confirm, allow_foreground=allow_foreground)
 
 
 def _app_bridge_ready() -> bool:

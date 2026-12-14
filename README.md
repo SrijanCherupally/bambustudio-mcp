@@ -75,7 +75,12 @@ Requirements and limits:
   second Bambu Studio window, and `show_in_app` refuses and tells you to turn it on.
 * If the open project has unsaved changes, Bambu Studio asks first; `show_in_app` cancels by default (nothing
   is lost) and reports it, so Claude can ask whether to save or discard.
-* Each action brings Bambu Studio to the front and uses the mouse for a moment (the pointer is put back).
+* Everything runs in the background: clicks are posted straight to Bambu Studio's controls, so it never
+  comes to the front and the mouse is not used. If Bambu Studio grabs the focus while loading a file, the
+  focus goes straight back to the window you were in. A minimized Bambu Studio is restored behind your
+  other windows for the action and minimized again afterwards.
+* If a background click has no effect, the tool returns an error rather than taking over the screen; only
+  `allow_foreground=true` (ask the user first) lets it bring the app forward and click for real.
 * Not readable from the app (drawn by the app itself): the 3D view, slice results in Preview (use
   `slice_project` / `inspect_project`), the object list, filament colours, the AMS display, fan readouts,
   and the filament-to-AMS mapping in the print dialog. Heater labels in `app_status` are by position.

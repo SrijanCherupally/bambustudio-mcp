@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Callable
 
@@ -98,6 +99,25 @@ def _find_toplevel(class_name: str, title_re: str) -> int | None:
     return found[0] if found else None
 
 
+def _pid_of(hwnd: int) -> int:
+    pid = ctypes.c_ulong()
+    ctypes.windll.user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+    return pid.value
+
+
+def _wait(cond: Callable[[], bool], timeout: float, step: float = 0.2) -> bool:
+    end = time.time() + timeout
+    while True:
+        try:
+            if cond():
+                return True
+        except Exception:
+            pass
+        if time.time() >= end:
+            return False
+        time.sleep(step)
+
+
 def _find_child(parent: int, class_name: str) -> int | None:
     """First visible descendant window of this class."""
     user32 = ctypes.windll.user32
@@ -114,6 +134,23 @@ def _find_child(parent: int, class_name: str) -> int | None:
 
     user32.EnumChildWindows(parent, cb, 0)
     return found[0] if found else None
+
+
+def _children(parent: int, class_name: str) -> list[int]:
+    """All descendant windows of this class (shown or not), in creation order."""
+    user32 = ctypes.windll.user32
+    found: list[int] = []
+    cls = ctypes.create_unicode_buffer(256)
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def cb(hwnd, _):
+        user32.GetClassNameW(hwnd, cls, 256)
+        if cls.value == class_name:
+            found.append(hwnd)
+        return True
+
+    user32.EnumChildWindows(parent, cb, 0)
+    return found
 
 
 def _dialog_hwnds(owner: int) -> list[int]:
@@ -155,6 +192,7 @@ class BambuApp:
         self.data_dir = data_dir
         self.title_re = title_re
         self._hwnd: int | None = None
+        self._canvas_tab: dict[int, str] = {}  # 3D canvas window -> "Prepare" / "Preview"
 
     # ------------------------------------------------------------------ window + low-level helpers
     def window(self, required: bool = True):
@@ -174,6 +212,58 @@ class BambuApp:
     def running(self) -> bool:
         with _com():
             return self.window(required=False) is not None
+
+    # Clicks are delivered in the background: mouse messages posted straight to the control's own window,
+    # so Bambu Studio is not brought to the front and the real mouse pointer never moves. Only with
+    # allow_foreground=True (per call) do we fall back to bringing the app forward and clicking for real.
+    allow_foreground = False
+
+    def _ctrl_hwnd(self, ctrl) -> tuple[int, Any]:
+        c = ctrl
+        for _ in range(12):
+            if c is None:
+                break
+            h = c.NativeWindowHandle
+            if h:
+                return h, c
+            c = c.GetParentControl()
+        raise AppError(f"'{ctrl.Name}' has no window handle to send a background click to.")
+
+    def _post_click(self, ctrl) -> None:
+        user32 = ctypes.windll.user32
+        hwnd, owner = self._ctrl_hwnd(ctrl)
+        if owner is ctrl:  # the control is its own window: click the middle of its client area
+            rc = wintypes.RECT()
+            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            x, y = rc.right // 2, rc.bottom // 2
+        else:  # windowless child: translate its screen position into the parent window's coordinates
+            r = ctrl.BoundingRectangle
+            pt = wintypes.POINT((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+            user32.ScreenToClient(hwnd, ctypes.byref(pt))
+            x, y = pt.x, pt.y
+        lp = (y << 16) | (x & 0xFFFF)
+        for msg, wp in ((0x0200, 0), (0x0201, 0x0001), (0x0202, 0)):  # MOUSEMOVE, LBUTTONDOWN, LBUTTONUP
+            user32.PostMessageW(hwnd, msg, wp, lp)
+            time.sleep(0.04)
+
+    def _keep_in_background(self, prev_fg: int, settle: float = 0.4) -> bool:
+        """If Bambu Studio (or one of its dialogs) grabbed the focus, give it back to the window the user
+        was in and send Bambu Studio behind it. Returns True if focus had to be restored."""
+        user32 = ctypes.windll.user32
+        if not prev_fg or self.allow_foreground:
+            return False
+        bambu_pid = self._pid()
+        time.sleep(settle)
+        fg = user32.GetForegroundWindow()
+        if not fg or fg == prev_fg or _pid_of(fg) != bambu_pid or _pid_of(prev_fg) == bambu_pid:
+            return False
+        SWP = 0x0001 | 0x0002 | 0x0010  # NOSIZE | NOMOVE | NOACTIVATE
+        user32.SetWindowPos(ctypes.c_void_p(self._hwnd), ctypes.c_void_p(1), 0, 0, 0, 0, SWP)  # HWND_BOTTOM
+        user32.SetForegroundWindow(ctypes.c_void_p(prev_fg))
+        return True
+
+    def _pid(self) -> int:
+        return _pid_of(self._hwnd) if self._hwnd else 0
 
     def _front(self, w) -> None:
         user32 = ctypes.windll.user32
@@ -209,21 +299,43 @@ class BambuApp:
         c = getattr(parent, ctype)(**kw)
         return c if c.Exists(timeout, 0.2) else None
 
-    def _click(self, ctrl) -> None:
+    def _click(self, ctrl, verify: Callable[[], bool] | None = None, what: str = "") -> None:
+        """Click a control in the background. `verify` (optional) checks that the click took effect;
+        if it did not, fall back to a real foreground click only when allow_foreground is set."""
+        user32 = ctypes.windll.user32
+        prev_fg = user32.GetForegroundWindow()
+        done = False
+        try:
+            if ctrl.ControlTypeName == "ButtonControl" and ctrl.GetPattern(auto.PatternId.InvokePattern):
+                ctrl.GetInvokePattern().Invoke()
+                done = True
+        except Exception:
+            done = False
+        if not done:
+            self._post_click(ctrl)
+        self._keep_in_background(prev_fg)
+        if verify is None or _wait(verify, 4.0):
+            return
+        if not self.allow_foreground:
+            raise AppError(f"Background click on '{what or ctrl.Name}' had no effect. Retry with "
+                           "allow_foreground=true to let the tool bring Bambu Studio to the front and click.")
+        w = self.window()
+        self._front(w)
         r = ctrl.BoundingRectangle
-        if r.width() <= 0 or r.height() <= 0:
-            raise AppError(f"'{ctrl.Name}' is not visible on screen.")
         pos = auto.GetCursorPos()
         try:
             auto.Click((r.left + r.right) // 2, (r.top + r.bottom) // 2, waitTime=0.1)
         finally:
             auto.SetCursorPos(*pos)
+        if not _wait(verify, 4.0):
+            raise AppError(f"Clicking '{what or ctrl.Name}' had no effect, even in the foreground.")
 
     @staticmethod
     def _visible(c) -> bool:
+        """Shown (has a size). Not IsOffscreen: that is also true for everything while the app is minimized."""
         try:
             r = c.BoundingRectangle
-            return not c.IsOffscreen and r.width() > 0 and r.height() > 0
+            return r.width() > 0 and r.height() > 0
         except Exception:
             return False
 
@@ -263,21 +375,92 @@ class BambuApp:
             raise AppError(f"Tab '{tab}' not found. Tabs: {', '.join(TABS)}")
         return t
 
-    def _switch(self, w, tab: str, settle: float = 1.0) -> None:
-        self._front(w)
-        self._click(self._tab(w, tab))
-        time.sleep(settle)
+    def _on_device(self, w) -> bool:
+        return self._find(w, name="Printing Progress", ctype="TextControl", depth=12) is not None
 
-    def switch_tab(self, tab: str) -> dict:
-        tab = next((t for t in TABS if t.lower() == tab.strip().lower()), tab)
+    def _state(self, w) -> tuple:
+        return (self._canvas_id(w), self._on_device(w))
+
+    def current_tab(self, w) -> str | None:
+        if self._on_device(w):
+            return "Device"
+        cid = self._canvas_id(w)
+        if cid not in self._canvas_tab:
+            # Bambu Studio creates the Prepare 3D view first and the Preview one second
+            gl = _children(w.NativeWindowHandle, "wxGLCanvas")
+            if len(gl) >= 2:
+                self._canvas_tab.setdefault(gl[0], "Prepare")
+                self._canvas_tab.setdefault(gl[1], "Preview")
+        return self._canvas_tab.get(cid)
+
+    def _switch(self, w, tab: str, settle: float = 0.6) -> None:
+        if self.current_tab(w) == tab:
+            return
+        before = self._state(w)
+        self._click(self._tab(w, tab), verify=lambda: self._state(w) != before, what=f"{tab} tab")
+        time.sleep(settle)
+        if tab in ("Prepare", "Preview"):
+            cid = self._canvas_id(w)
+            if cid:
+                self._canvas_tab[cid] = tab
+
+    def _unminimize(self, w) -> bool:
+        """A minimized Bambu Studio has no on-screen controls to read or click. Restore it without
+        activating it and keep it behind every other window. Returns True if it was minimized."""
+        user32 = ctypes.windll.user32
+        hwnd = w.NativeWindowHandle
+        if not user32.IsIconic(hwnd):
+            return False
+        prev_fg = user32.GetForegroundWindow()
+        user32.ShowWindow(ctypes.c_void_p(hwnd), 4)  # SW_SHOWNOACTIVATE
+        user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        if prev_fg and user32.GetForegroundWindow() != prev_fg:
+            user32.SetForegroundWindow(ctypes.c_void_p(prev_fg))
+        time.sleep(0.8)  # let it lay out its controls
+        return True
+
+    @staticmethod
+    def _reminimize(hwnd: int) -> None:
+        ctypes.windll.user32.ShowWindow(ctypes.c_void_p(hwnd), 7)  # SW_SHOWMINNOACTIVE
+
+    @contextmanager
+    def _session(self, allow_foreground: bool = False):
         with _com():
+            old = self.allow_foreground
+            self.allow_foreground = allow_foreground
             w = self.window()
+            was_min = self._unminimize(w)
+            try:
+                yield w
+            finally:
+                self.allow_foreground = old
+                if was_min:
+                    self._reminimize(w.NativeWindowHandle)
+
+    def switch_tab(self, tab: str, allow_foreground: bool = False) -> dict:
+        tab = next((t for t in TABS if t.lower() == tab.strip().lower()), tab)
+        with self._session(allow_foreground) as w:
             self._switch(w, tab)
             return {"tab": tab, "window": w.Name}
 
     # ------------------------------------------------------------------ open a file
-    def show(self, path: Path, on_unsaved: str = "cancel", timeout: float = 90) -> dict:
-        """Open `path` in the running app (or start the app with it)."""
+    def show(self, path: Path, on_unsaved: str = "cancel", timeout: float = 90,
+             allow_foreground: bool = False) -> dict:
+        """Open `path` in the running app (or start the app with it), keeping it in the background:
+        if Bambu Studio grabs the focus, it goes back to the window the user was in."""
+        prev_fg = ctypes.windll.user32.GetForegroundWindow() if IS_WINDOWS else 0
+        old = self.allow_foreground
+        self.allow_foreground = allow_foreground
+        try:
+            res = self._show(Path(path), on_unsaved, timeout)
+            with _com():
+                if self.window(required=False) is not None and self._keep_in_background(prev_fg, settle=0.3):
+                    res["focus_restored"] = True
+            return res
+        finally:
+            self.allow_foreground = old
+
+    def _show(self, path: Path, on_unsaved: str, timeout: float) -> dict:
         path = Path(path).resolve()
         if not path.exists():
             raise FileNotFoundError(path)
@@ -294,6 +477,8 @@ class BambuApp:
                                 "Ask the user to turn on Preferences -> 'Allow only one instance' in Bambu Studio "
                                 "(then restart Bambu Studio once), and try again."),
                 }
+            if w is not None:
+                self._unminimize(w)  # dialogs of a minimized app can't be answered
             before = w.Name if w is not None else None
             subprocess.Popen([self.exe, str(path)], close_fds=True,
                              creationflags=0x00000008 if IS_WINDOWS else 0)  # DETACHED_PROCESS
@@ -307,13 +492,33 @@ class BambuApp:
             while time.time() - t0 < timeout:
                 w = self.window(required=False)
                 if w is not None:
-                    if (w.Name or "").startswith(stem + " - ") or (w.Name or "").startswith(stem + "*"):
+                    # if this file was already open, the title matches from the start: then wait for the
+                    # app's "Drop project file" question (it comes within a second or two) before returning
+                    reopening = before is not None and (before.startswith(stem + " - ") or before.startswith(stem + "*"))
+                    ready = handled is not None or not reopening or time.time() - t0 > 8
+                    if ready and ((w.Name or "").startswith(stem + " - ") or (w.Name or "").startswith(stem + "*")):
                         res = {"shown": True, "window": w.Name, "seconds": round(time.time() - t0, 1)}
                         if handled:
                             res["dialog"] = handled
                         return res
                     for dlg in self._dialogs(w):
                         info = self._describe(dlg)
+                        if "Open as project" in info["texts"] or "Open as project" in info["buttons"]:
+                            # "Drop project file": open it as a project (not geometry only), then OK.
+                            # Any unsaved-changes question about the current project comes after this.
+                            opt = self._find(dlg, name="Open as project", depth=10)
+                            if opt is not None:
+                                self._click(opt)
+                                time.sleep(0.3)
+                            ok = self._find(dlg, name="OK", depth=10)
+                            if ok is None:
+                                raise AppError(f"No OK button in Bambu Studio's dialog: {info}")
+                            dh = dlg.NativeWindowHandle
+                            self._click(ok, verify=lambda: not ctypes.windll.user32.IsWindowVisible(dh),
+                                        what="OK in the 'Drop project file' dialog")
+                            handled = {**info, "answered": "Open as project + OK"}
+                            time.sleep(0.8)
+                            continue
                         choice = self._answer(dlg, info, on_unsaved)
                         handled = {**info, "answered": choice}
                         if choice in ("Cancel", "closed"):
@@ -334,26 +539,31 @@ class BambuApp:
         }.get(on_unsaved, [r"^Cancel$"])
         for pat in wanted:
             for c, _ in auto.WalkControl(dlg, includeTop=False, maxDepth=20):
-                if c.Name and re.match(pat, c.Name.strip(), re.I) and self._visible(c):
-                    self._click(c)
+                name = (c.Name or "").strip()
+                if name and re.match(pat, name, re.I) and self._visible(c):
+                    dh = dlg.NativeWindowHandle
+                    self._click(c, verify=lambda: not ctypes.windll.user32.IsWindowVisible(dh),
+                                what=f"{name} in '{info.get('title')}'")  # the dialog is gone afterwards
                     time.sleep(0.5)
-                    return c.Name.strip()
+                    return name
         if on_unsaved == "cancel":
             ctypes.windll.user32.PostMessageW(dlg.NativeWindowHandle, WM_CLOSE, 0, 0)
             return "closed"
         raise AppError(f"Could not find a '{on_unsaved}' button in Bambu Studio's dialog: {info}")
 
     # ------------------------------------------------------------------ slice
-    def slice(self, timeout: float = 900) -> dict:
-        with _com():
-            w = self.window()
+    def slice(self, timeout: float = 900, allow_foreground: bool = False) -> dict:
+        with self._session(allow_foreground) as w:
             self._switch(w, "Prepare", settle=0.5)
             prepare_canvas = self._canvas_id(w)
             btn = self._find(w, name="Slice plate", ctype="PaneControl", depth=6)
             if btn is None:
                 raise AppError("'Slice plate' button not found.")
             pid = w.ProcessId
-            self._click(btn)
+            hw = w.NativeWindowHandle
+            # Bambu Studio switches to Preview as soon as slicing starts (or shows a dialog)
+            self._click(btn, verify=lambda: _find_child(hw, "wxGLCanvas") != prepare_canvas or bool(self._dialogs(w)),
+                        what="Slice plate")
             t0 = time.time()
             switched = False
             quiet_since = None
@@ -371,6 +581,8 @@ class BambuApp:
                 if switched and not busy:
                     quiet_since = quiet_since or time.time()
                     if time.time() - quiet_since > 2.0:
+                        if cid:
+                            self._canvas_tab[cid] = "Preview"
                         return {"sliced": True, "tab": "Preview", "seconds": round(time.time() - t0, 1),
                                 "note": "Slice results (time, grams) are drawn in the 3D view and cannot be read; "
                                         "use slice_project / inspect_project on the file for numbers."}
@@ -382,18 +594,19 @@ class BambuApp:
     _TEMP_LABELS = {1: ["nozzle"], 2: ["nozzle", "bed"], 3: ["nozzle", "bed", "chamber"],
                     4: ["nozzle_left", "nozzle_right", "bed", "chamber"]}
 
-    def status(self, return_to_previous: bool = True) -> dict:
-        with _com():
-            w = self.window()
+    def status(self, return_to_previous: bool = True, allow_foreground: bool = False) -> dict:
+        with self._session(allow_foreground) as w:
             prev_canvas = self._canvas_id(w)
-            on_device = self._find(w, name="Printing Progress", ctype="TextControl", depth=12) is not None
+            on_device = self._on_device(w)
             if not on_device:
                 self._switch(w, "Device", settle=1.5)
             out = self._read_device(w)
             if return_to_previous and not on_device:
-                self._switch(w, "Prepare", settle=0.6)
-                if prev_canvas and self._canvas_id(w) != prev_canvas:
-                    self._switch(w, "Preview", settle=0.6)
+                prev_tab = self._canvas_tab.get(prev_canvas)
+                self._switch(w, prev_tab or "Prepare", settle=0.4)
+                if prev_tab is None and prev_canvas and self._canvas_id(w) != prev_canvas:
+                    self._switch(w, "Preview", settle=0.4)
+                out["returned_to"] = self.current_tab(w)
             return out
 
     def _read_device(self, w) -> dict:
@@ -429,14 +642,22 @@ class BambuApp:
         return res
 
     # ------------------------------------------------------------------ print
-    def print_job(self, confirm: bool = False, timeout: float = 600) -> dict:
-        with _com():
-            w = self.window()
-            self._front(w)
+    def print_job(self, confirm: bool = False, timeout: float = 600, allow_foreground: bool = False) -> dict:
+        prev_fg = ctypes.windll.user32.GetForegroundWindow()
+        with self._session(allow_foreground) as w:
+            res = self._print_job(w, confirm, timeout)
+            if self._keep_in_background(prev_fg, settle=0.3):
+                res["focus_restored"] = True
+            return res
+
+    def _print_job(self, w, confirm: bool, timeout: float) -> dict:
             btn = self._find(w, name="Print plate", ctype="PaneControl", depth=6)
             if btn is None:
                 raise AppError("'Print plate' button not found.")
-            self._click(btn)
+            canvas0 = self._canvas_id(w)
+            # the print dialog opens (or the app first slices and switches to Preview)
+            self._click(btn, verify=lambda: bool(self._dialogs(w)) or self._canvas_id(w) != canvas0,
+                        what="Print plate")
             t0 = time.time()
             dlg = None
             while time.time() - t0 < timeout:

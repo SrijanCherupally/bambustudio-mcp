@@ -42,3 +42,21 @@ def test_parse_progress_from_device_tab():
     assert job["name"] == "SH1 Connector Box" and job["state"] == "Finished"
     assert job["total_time"] == "3h55min37s" and job["weight"] == "104.17g"
     assert job["progress_percent"] == 100 and job["layer"] == "112/112" and job["time_left"] == "0min"
+
+
+def test_background_click_never_falls_back_to_foreground(monkeypatch):
+    b = app.BambuApp(None, None)
+    called = []
+
+    class _C:
+        Name = "Slice plate"
+        ControlTypeName = "PaneControl"
+
+    monkeypatch.setattr(b, "_post_click", lambda c: called.append("post"))
+    monkeypatch.setattr(b, "_keep_in_background", lambda fg, settle=0.4: False)
+    monkeypatch.setattr(b, "_front", lambda w: called.append("front"))
+    monkeypatch.setattr(app, "_wait", lambda cond, timeout, step=0.2: False)
+    import pytest
+    with pytest.raises(app.AppError, match="allow_foreground"):
+        b._click(_C(), verify=lambda: False)
+    assert called == ["post"]
