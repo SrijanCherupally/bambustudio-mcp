@@ -83,6 +83,10 @@ Requirements and limits:
   no new process starts. Bambu Studio still raises itself when it loads a file, starts slicing, opens
   the print dialog or shows the Device tab, so for those actions its window is made fully transparent
   (and put back afterwards): nothing is drawn, and the focus goes straight back to your window.
+* Known limit: during those four actions Bambu Studio's own code still takes the keyboard focus for a
+  few milliseconds (invisibly) before it is handed back. It is not caused by the bridge (all its window
+  calls are non-activating and it injects no input) and it is not stopped by LockSetForegroundWindow or
+  WS_EX_NOACTIVATE; a key pressed in exactly that instant could reach Bambu Studio.
 * `app_status` reads the Device page in place (even while another tab is showing or the app is
   minimized), so it doesn't touch the app at all.
 * Dialogs Bambu Studio opens during an action (print dialog, "Drop project file", questions) are moved
