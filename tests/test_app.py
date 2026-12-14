@@ -1,4 +1,6 @@
 import sys
+
+import pytest
 import json
 
 from bambustudio_mcp import app
