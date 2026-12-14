@@ -79,6 +79,10 @@ Requirements and limits:
   comes to the front and the mouse is not used. If Bambu Studio grabs the focus while loading a file, the
   focus goes straight back to the window you were in. A minimized Bambu Studio is restored behind your
   other windows for the action and minimized again afterwards.
+* Files are handed to the running app directly (the same message its second instance would send), so
+  no new process starts. Bambu Studio still raises itself when it loads a file, starts slicing, opens
+  the print dialog or shows the Device tab, so for those actions its window is made fully transparent
+  (and put back afterwards): nothing is drawn, and the focus goes straight back to your window.
 * `app_status` reads the Device page in place (even while another tab is showing or the app is
   minimized), so it doesn't touch the app at all.
 * Dialogs Bambu Studio opens during an action (print dialog, "Drop project file", questions) are moved

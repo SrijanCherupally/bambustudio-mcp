@@ -153,6 +153,45 @@ def _children(parent: int, class_name: str) -> list[int]:
     return found
 
 
+def escape_strings_cstyle(strs: list[str]) -> str:
+    """Bambu Studio's (libslic3r) escape_strings_cstyle: ';'-joined, strings with special characters quoted."""
+    out = []
+    for s in strs:
+        quote = (len(strs) == 1 and s == "") or any(c in s for c in " ;\t\\\"\r\n")
+        if quote:
+            s = s.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
+            s = f'"{s}"'
+        out.append(s)
+    return ";".join(out)
+
+
+class _COPYDATASTRUCT(ctypes.Structure):
+    _fields_ = [("dwData", ctypes.c_size_t), ("cbData", wintypes.DWORD), ("lpData", ctypes.c_void_p)]
+
+
+def send_copydata(hwnd: int, message: str, timeout_ms: int = 5000) -> bool:
+    """Send Bambu Studio's running instance the message its second instance would send when you open a
+    file (WM_COPYDATA, dwData=1, UTF-16 command line). No new process is started, so nothing gets the right
+    to take the foreground."""
+    u = ctypes.windll.user32
+    buf = ctypes.create_unicode_buffer(message)
+    cds = _COPYDATASTRUCT(1, ctypes.sizeof(buf), ctypes.cast(buf, ctypes.c_void_p))
+    res = ctypes.c_size_t()
+    u.SendMessageTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t)]
+    ok = u.SendMessageTimeoutW(ctypes.c_void_p(hwnd), 0x004A, None, ctypes.byref(cds), 0x0002, timeout_ms,
+                               ctypes.byref(res))
+    return bool(ok)
+
+
+def instance_window() -> int | None:
+    """Bambu Studio's main window, recognised by the property its single-instance code sets."""
+    u = ctypes.windll.user32
+    u.GetPropW.restype = ctypes.c_void_p
+    h = _find_toplevel("wxWindowNR", MAIN_TITLE_RE)
+    return h if h and u.GetPropW(ctypes.c_void_p(h), "Instance_Hash_Minor") else None
+
+
 def _wtext(hwnd: int) -> str:
     """Window text of another process's window (WM_GETTEXT; works for hidden windows too)."""
     buf = ctypes.create_unicode_buffer(1024)
@@ -247,6 +286,60 @@ def read_device_page(main: int) -> dict | None:
                     "AMS and fan readouts are not readable from the app."}
 
 
+_CLOAK_PROP = "bambustudio_mcp_exstyle"
+WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x00080000, 0x08000000
+
+
+def _exstyle(hwnd: int) -> int:
+    u = ctypes.windll.user32
+    u.GetWindowLongW.restype = ctypes.c_long
+    return u.GetWindowLongW(ctypes.c_void_p(hwnd), -20) & 0xFFFFFFFF
+
+
+def _set_exstyle(hwnd: int, ex: int) -> None:
+    u = ctypes.windll.user32
+    u.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+    u.SetWindowLongW(ctypes.c_void_p(hwnd), -20, ctypes.c_long(ex if ex < 0x80000000 else ex - 0x100000000))
+
+
+def make_transparent(hwnd: int) -> None:
+    """Make a window fully transparent (layered, alpha 0): even if Windows brings it forward, nothing is
+    drawn. The original ex-style is remembered in a window property so it can always be restored."""
+    u = ctypes.windll.user32
+    u.GetPropW.restype = ctypes.c_void_p
+    if u.GetPropW(ctypes.c_void_p(hwnd), _CLOAK_PROP):
+        return
+    ex = _exstyle(hwnd)
+    u.SetPropW(ctypes.c_void_p(hwnd), _CLOAK_PROP, ctypes.c_void_p(ex + 1))  # +1: never store 0
+    _set_exstyle(hwnd, ex | WS_EX_LAYERED)
+    u.SetLayeredWindowAttributes(ctypes.c_void_p(hwnd), 0, 0, 2)  # LWA_ALPHA, alpha 0
+
+
+def restore_opacity(hwnd: int) -> None:
+    u = ctypes.windll.user32
+    u.GetPropW.restype = ctypes.c_void_p
+    u.RemovePropW.restype = ctypes.c_void_p
+    stored = u.GetPropW(ctypes.c_void_p(hwnd), _CLOAK_PROP)
+    if not stored:
+        return
+    ex = int(stored) - 1
+    if ex & WS_EX_LAYERED:
+        u.SetLayeredWindowAttributes(ctypes.c_void_p(hwnd), 0, 255, 2)
+    _set_exstyle(hwnd, ex)
+    u.RemovePropW(ctypes.c_void_p(hwnd), _CLOAK_PROP)
+    u.RedrawWindow(ctypes.c_void_p(hwnd), None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)  # INVALIDATE|ERASE|ALLCHILDREN|FRAME
+
+
+@contextmanager
+def transparent(hwnd: int):
+    make_transparent(hwnd)
+    try:
+        yield
+    finally:
+        time.sleep(0.25)  # let any late raise/activation happen while still invisible
+        restore_opacity(hwnd)
+
+
 class FocusGuard:
     """While active, keep Bambu Studio out of the user's way:
     * any dialog Bambu Studio opens (print dialog, "Drop project file", questions) is moved off-screen the
@@ -282,6 +375,7 @@ class FocusGuard:
         if rc.left <= self.OFF + 100:
             return
         self.moved[hwnd] = (rc.left, rc.top)
+        make_transparent(hwnd)
         u.SetWindowPos(ctypes.c_void_p(hwnd), None, self.OFF, self.OFF, 0, 0, 0x0001 | 0x0004 | 0x0010)
         self.events["dialogs_hidden"] += 1
 
@@ -294,7 +388,7 @@ class FocusGuard:
                     self.user_fg = hwnd
                 return
             u = ctypes.windll.user32
-            if event in (0x8002, 3):  # EVENT_OBJECT_SHOW / EVENT_SYSTEM_FOREGROUND
+            if event in (0x8000, 0x8002, 3):  # EVENT_OBJECT_CREATE / SHOW / EVENT_SYSTEM_FOREGROUND
                 self._hide(hwnd)
             if event == 3 and self.user_fg and u.IsWindow(ctypes.c_void_p(self.user_fg)):
                 u.SetWindowPos(ctypes.c_void_p(self.main), ctypes.c_void_p(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
@@ -309,6 +403,7 @@ class FocusGuard:
         self._thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
         proc = _WINEVENTPROC(self._on_event)
         hooks = [u.SetWinEventHook(3, 3, None, proc, 0, 0, 0),  # foreground changes, all processes
+                 u.SetWinEventHook(0x8000, 0x8000, None, proc, self.pid, 0, 0),  # windows created by Bambu
                  u.SetWinEventHook(0x8002, 0x8002, None, proc, self.pid, 0, 0)]  # windows shown by Bambu
         self._ready.set()
         msg = wintypes.MSG()
@@ -337,6 +432,7 @@ class FocusGuard:
             u.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)  # WM_QUIT
         for hwnd, (x, y) in self.moved.items():
             if u.IsWindow(ctypes.c_void_p(hwnd)) and u.IsWindowVisible(ctypes.c_void_p(hwnd)):
+                restore_opacity(hwnd)
                 u.SetWindowPos(ctypes.c_void_p(hwnd), None, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010)
         return False
 
@@ -413,6 +509,7 @@ class BambuApp:
         hwnd = _find_toplevel("wxWindowNR", self.title_re)
         if hwnd:
             self._hwnd = hwnd
+            restore_opacity(hwnd)  # in case an earlier run was killed while the window was transparent
             return auto.ControlFromHandle(hwnd)
         if required:
             raise AppError("Bambu Studio is not running (no 'BambuStudio' window found).")
@@ -640,23 +737,33 @@ class BambuApp:
         return g
 
     @contextmanager
-    def _session(self, allow_foreground: bool = False):
+    def _session(self, allow_foreground: bool = False, invisible: bool = False):
+        """invisible=True: for actions after which Bambu Studio forces itself forward (loading a file, the
+        print dialog, the Device tab): the window is made fully transparent for the duration."""
         with _com():
             old = self.allow_foreground
             self.allow_foreground = allow_foreground
             w = self.window()
-            was_min = self._unminimize(w)
+            hwnd = w.NativeWindowHandle
+            # a minimized window is restored (behind everything) for the action: keep that invisible too
+            invisible = invisible or bool(ctypes.windll.user32.IsIconic(ctypes.c_void_p(hwnd)))
+            cloak = transparent(hwnd) if invisible and not allow_foreground else contextmanager(lambda: (yield))()
             try:
-                with self._guard(w):
-                    yield w
+                with cloak:
+                    was_min = self._unminimize(w)
+                    try:
+                        with self._guard(w):
+                            yield w
+                    finally:
+                        if was_min:
+                            self._reminimize(hwnd)
             finally:
                 self.allow_foreground = old
-                if was_min:
-                    self._reminimize(w.NativeWindowHandle)
 
     def switch_tab(self, tab: str, allow_foreground: bool = False) -> dict:
         tab = next((t for t in TABS if t.lower() == tab.strip().lower()), tab)
-        with self._session(allow_foreground) as w:
+        # clicking the Device tab makes Bambu Studio activate itself: do that one invisibly
+        with self._session(allow_foreground, invisible=(tab == "Device")) as w:
             self._switch(w, tab)
             return {"tab": tab, "window": w.Name}
 
@@ -665,20 +772,22 @@ class BambuApp:
              allow_foreground: bool = False) -> dict:
         """Open `path` in the running app (or start the app with it), keeping it in the background:
         if Bambu Studio grabs the focus, it goes back to the window the user was in."""
-        prev_fg = ctypes.windll.user32.GetForegroundWindow() if IS_WINDOWS else 0
-        old = self.allow_foreground
-        self.allow_foreground = allow_foreground
-        try:
-            with _com():
-                w0 = self.window(required=False) if IS_WINDOWS else None
-            with self._guard(w0):
-                res = self._show(Path(path), on_unsaved, timeout)
-            with _com():
-                if self.window(required=False) is not None and self._keep_in_background(prev_fg, settle=0.3):
-                    res["focus_restored"] = True
-            return res
-        finally:
-            self.allow_foreground = old
+        with _com():
+            running = self.window(required=False) is not None
+        if not running:
+            if not allow_foreground:
+                return {"shown": False, "reason": "app_not_running",
+                        "message": "Bambu Studio isn't running. Starting it would put it on screen, so ask the user to "
+                                   "open Bambu Studio (or call again with allow_foreground=true if they agree)."}
+            old = self.allow_foreground
+            self.allow_foreground = True
+            try:
+                return self._show(Path(path), on_unsaved, timeout)
+            finally:
+                self.allow_foreground = old
+        # Loading a file makes Bambu Studio bring itself forward: keep it fully transparent meanwhile.
+        with self._session(allow_foreground, invisible=True):
+            return self._show(Path(path), on_unsaved, timeout)
 
     def _show(self, path: Path, on_unsaved: str, timeout: float) -> dict:
         path = Path(path).resolve()
@@ -697,11 +806,16 @@ class BambuApp:
                                 "Ask the user to turn on Preferences -> 'Allow only one instance' in Bambu Studio "
                                 "(then restart Bambu Studio once), and try again."),
                 }
-            if w is not None:
-                self._unminimize(w)  # dialogs of a minimized app can't be answered
             before = w.Name if w is not None else None
-            subprocess.Popen([self.exe, str(path)], close_fds=True,
-                             creationflags=0x00000008 if IS_WINDOWS else 0)  # DETACHED_PROCESS
+            target = instance_window() if w is not None else None
+            if target and send_copydata(target, escape_strings_cstyle([self.exe, str(path)])):
+                pass  # handed straight to the running app, as its second instance would; no new process
+            elif w is not None and not self.allow_foreground:
+                raise AppError("Couldn't hand the file to the running Bambu Studio directly; opening it another way "
+                               "would bring the app to the front. Retry with allow_foreground=true if the user agrees.")
+            else:
+                subprocess.Popen([self.exe, str(path)], close_fds=True,
+                                 creationflags=0x00000008 if IS_WINDOWS else 0)  # DETACHED_PROCESS
             stem = path.name
             for suf in (".gcode.3mf", ".3mf", ".stl", ".step", ".stp", ".obj"):
                 if stem.lower().endswith(suf):
@@ -773,7 +887,8 @@ class BambuApp:
 
     # ------------------------------------------------------------------ slice
     def slice(self, timeout: float = 900, allow_foreground: bool = False) -> dict:
-        with self._session(allow_foreground) as w:
+        # Bambu Studio activates itself when slicing starts: keep it transparent until slicing is done
+        with self._session(allow_foreground, invisible=True) as w:
             self._switch(w, "Prepare", settle=0.5)
             prepare_canvas = self._canvas_id(w)
             btn = self._find(w, name="Slice plate", ctype="PaneControl", depth=6)
@@ -873,7 +988,7 @@ class BambuApp:
     # ------------------------------------------------------------------ print
     def print_job(self, confirm: bool = False, timeout: float = 600, allow_foreground: bool = False) -> dict:
         prev_fg = ctypes.windll.user32.GetForegroundWindow()
-        with self._session(allow_foreground) as w:
+        with self._session(allow_foreground, invisible=True) as w:  # the print dialog activates the app
             res = self._print_job(w, confirm, timeout)
             if self._keep_in_background(prev_fg, settle=0.3):
                 res["focus_restored"] = True
@@ -885,8 +1000,13 @@ class BambuApp:
                 raise AppError("'Print plate' button not found.")
             canvas0 = self._canvas_id(w)
             # the print dialog opens (or the app first slices and switches to Preview)
-            self._click(btn, verify=lambda: bool(self._dialogs(w)) or self._canvas_id(w) != canvas0,
-                        what="Print plate")
+            try:
+                self._click(btn, verify=lambda: bool(self._dialogs(w)) or self._canvas_id(w) != canvas0,
+                            what="Print plate")
+            except AppError as e:
+                raise AppError("Pressing Print plate did nothing. The plate probably isn't sliced in the app yet "
+                               "(loading or editing a project clears the slice): call app_slice first. "
+                               f"({e})") from None
             t0 = time.time()
             dlg = None
             while time.time() - t0 < timeout:
